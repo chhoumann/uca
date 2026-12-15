@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -13,8 +12,8 @@ import (
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
-	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/version"
+	"github.com/mattn/go-runewidth"
 )
 
 type checkState string
@@ -71,9 +70,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, checkConcurrency)
 	for i, agent := range selected {
-		wg.Add(1)
-		go func(i int, agent agents.Agent) {
-			defer wg.Done()
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			resolved := agentspec.Resolve(agent, env)
@@ -93,7 +90,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			res.Latest = <-latestCh
 			res.State = compareVersions(res.Current, res.Latest)
 			results[i] = res
-		}(i, agent)
+		})
 	}
 	wg.Wait()
 	return results
@@ -111,9 +108,7 @@ func hasOutdated(results []checkResult) bool {
 func printCheck(results []checkResult, unknown []string, opts options) {
 	nameWidth := 0
 	for _, res := range results {
-		if len(res.Agent.Name) > nameWidth {
-			nameWidth = len(res.Agent.Name)
-		}
+		nameWidth = max(nameWidth, runewidth.StringWidth(res.Agent.Name))
 	}
 	upToDate, outdated, unknownCnt, missing := []string{}, []string{}, []string{}, []string{}
 	for _, res := range results {
@@ -136,9 +131,9 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Explain && res.Method != "" {
-			detail = fmt.Sprintf("%s [%s]", detail, ui.MethodLabel(res.Method))
+			detail = fmt.Sprintf("%s [%s]", detail, res.Method)
 		}
-		fmt.Fprintf(os.Stdout, "%-*s  %s\n", nameWidth, res.Agent.Name, detail)
+		fmt.Fprintf(os.Stdout, "%s  %s\n", runewidth.FillRight(res.Agent.Name, nameWidth), detail)
 	}
 	printSummaryLine("outdated", outdated)
 	printSummaryLine("up-to-date", upToDate)
@@ -182,13 +177,4 @@ func buildCheckReport(results []checkResult, unknown []string) jsonCheckReport {
 		report.Summary[string(res.State)]++
 	}
 	return report
-}
-
-func printCheckJSON(results []checkResult, unknown []string) {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(buildCheckReport(results, unknown)); err != nil {
-		fmt.Fprintf(os.Stderr, "uca: failed to encode JSON: %v\n", err)
-	}
 }

@@ -5,7 +5,7 @@ package main
 import (
 	"context"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +17,8 @@ import (
 	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/vercache"
 	"github.com/chhoumann/uca/internal/version"
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/term"
 )
 
 const (
@@ -32,21 +34,7 @@ const versionCmdTimeout = 10 * time.Second
 var verCache *vercache.Cache
 
 func shouldShowUI(opts options) bool {
-	if opts.Quiet || opts.JSON {
-		return false
-	}
-	if !isTTY(os.Stdout) {
-		return false
-	}
-	return true
-}
-
-func isTTY(file *os.File) bool {
-	stat, err := file.Stat()
-	if err != nil {
-		return false
-	}
-	return (stat.Mode() & os.ModeCharDevice) != 0
+	return !opts.Quiet && !opts.JSON && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 func runAll(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options, uiEnabled bool) []result {
@@ -167,21 +155,13 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 	taskCh := make(chan updateTask, len(selected))
 	var workerWG sync.WaitGroup
 	if !opts.DryRun {
-		workerCount := effectiveConcurrency(opts, len(selected))
-		if workerCount > len(selected) && len(selected) > 0 {
-			workerCount = len(selected)
-		}
-		if workerCount < 1 {
-			workerCount = 1
-		}
-		workerWG.Add(workerCount)
-		for i := 0; i < workerCount; i++ {
-			go func() {
-				defer workerWG.Done()
+		workerCount := min(effectiveConcurrency(opts, len(selected)), len(selected))
+		for range workerCount {
+			workerWG.Go(func() {
 				for task := range taskCh {
 					runTask(ctx, task, env, opts, locker, events, results)
 				}
-			}()
+			})
 		}
 	}
 
@@ -191,9 +171,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 		if ctx.Err() != nil {
 			break // user interrupted during detection; stop scheduling more work
 		}
-		resolveWG.Add(1)
-		go func(i int, agent agents.Agent) {
-			defer resolveWG.Done()
+		resolveWG.Go(func() {
 			resolveSem <- struct{}{}
 			defer func() { <-resolveSem }()
 			resolved := agentspec.Resolve(agent, env)
@@ -247,7 +225,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 				}
 			}
 			works[i] = work
-		}(i, agent)
+		})
 	}
 	resolveWG.Wait()
 
@@ -287,7 +265,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 		if len(batchIndexes) == 0 {
 			continue
 		}
-		sort.Strings(pkgs)
+		slices.Sort(pkgs)
 		cmd := agentspec.NodeBatchUpdateCommand(kind, pkgs)
 		group := make([]agentWork, 0, len(indexes))
 		for _, idx := range batchIndexes {
@@ -427,9 +405,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 			}
 			before := prepared[i].Before
 			spec := work.nodePackageVersion
-			wg.Add(1)
-			go func(i int, before, pkg, spec string) {
-				defer wg.Done()
+			wg.Go(func() {
 				latest := env.NodeLatestVersion(previewCtx, kind, pkg, spec)
 				if latest == "" {
 					return
@@ -439,7 +415,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 					after = latest
 				}
 				prepared[i].After = after
-			}(i, before, pkg, spec)
+			})
 		}
 		wg.Wait()
 		cancel()
@@ -509,11 +485,9 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 	afters := make([]string, len(task.agents))
 	var afterWG sync.WaitGroup
 	for i, work := range task.agents {
-		afterWG.Add(1)
-		go func(i int, work agentWork) {
-			defer afterWG.Done()
+		afterWG.Go(func() {
 			afters[i] = getVersion(ctx, work.agent, env, work.method, work.versionCmd)
-		}(i, work)
+		})
 	}
 	afterWG.Wait()
 	for i, work := range task.agents {
@@ -601,9 +575,7 @@ func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env,
 	nameWidth := 0
 	for i, agent := range selected {
 		rows[i] = ui.Row{Name: agent.Name, Status: agents.StatusPending, Visible: false}
-		if len(agent.Name) > nameWidth {
-			nameWidth = len(agent.Name)
-		}
+		nameWidth = max(nameWidth, runewidth.StringWidth(agent.Name))
 	}
 
 	renderer := ui.NewRenderer(os.Stdout)

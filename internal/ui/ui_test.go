@@ -162,3 +162,38 @@ func TestRenderFrameBootVsDashboard(t *testing.T) {
 		t.Fatalf("full dashboard should not show 'detecting': %q", full)
 	}
 }
+
+func TestFitLineCellWidth(t *testing.T) {
+	for _, tc := range []struct {
+		width      int
+		text, want string
+	}{
+		{2, "tester", ".."},
+		{5, "👩‍💻test", "👩‍💻..."},
+		{5, "測試ab", "測..."},
+		{4, "e\u0301test", "e\u0301..."},
+	} {
+		r := Renderer{Width: tc.width}
+		if got := r.fitLine(tc.text); got != tc.want {
+			t.Errorf("fitting %q into %d cells: got %q, want %q", tc.text, tc.width, got, tc.want)
+		}
+	}
+}
+
+func TestFormatRowColorsOnlyVisibleIcon(t *testing.T) {
+	r := Renderer{Width: 40, UseColor: true}
+	row := Row{Name: "測試", Status: agents.StatusUpdated, Reason: agents.ReasonDryRun}
+	if got := r.formatRow(row, 6, false); !strings.HasPrefix(got, "測試   \x1b[35mdr\x1b[0m ") {
+		t.Errorf("icon misaligned after wide name: %q", got)
+	}
+	r.Width = 8
+	row.Name = "droid"
+	if got := r.formatRow(row, 5, false); got != "droid..." {
+		t.Errorf("truncated icon colored the name: %q", got)
+	}
+	row.Status = agents.StatusPending
+	r.Width = 9
+	if got := r.formatRow(row, 5, false); got != "droid ..." {
+		t.Errorf("truncated pending icon colored the ellipsis: %q", got)
+	}
+}

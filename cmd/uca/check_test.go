@@ -124,3 +124,15 @@ func TestRunCheckDetectsOutdated(t *testing.T) {
 		t.Fatalf("current/latest = %q/%q", results[0].Current, results[0].Latest)
 	}
 }
+
+func TestPrintCheckAlignsNamesByCellWidth(t *testing.T) {
+	results := []checkResult{
+		{Agent: agents.Agent{Name: "測試"}, State: checkMissing},
+		{Agent: agents.Agent{Name: "tester"}, State: checkMissing},
+		{Agent: agents.Agent{Name: "e\u0301"}, State: checkMissing},
+	}
+	out := captureStdout(t, func() { printCheck(results, nil, options{}) })
+	if !strings.HasPrefix(out, "測試    missing\ntester  missing\ne\u0301       missing\n") {
+		t.Fatalf("check details misaligned after wide or combining characters: %q", out)
+	}
+}

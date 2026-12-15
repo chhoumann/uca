@@ -120,8 +120,7 @@ func TestNodeManagerForBinary(t *testing.T) {
 	t.Setenv("PATH", dir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm].installed = true
-	env.node[agents.KindNpm].binDir.set(dir)
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return dir }}
 
 	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)
@@ -145,8 +144,7 @@ func TestNodeManagerForBinarySymlink(t *testing.T) {
 	t.Setenv("PATH", binDir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm].installed = true
-	env.node[agents.KindNpm].binDir.set(targetDir)
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return targetDir }}
 
 	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)
@@ -166,6 +164,28 @@ func TestParsePackageFromToken(t *testing.T) {
 	for _, tt := range tests {
 		if got := parsePackageFromToken(tt.token); got != tt.want {
 			t.Fatalf("parsePackageFromToken(%q) = %q, want %q", tt.token, got, tt.want)
+		}
+	}
+}
+
+func TestDetectionAfterLongLine(t *testing.T) {
+	const banner = "#!/bin/sh\nprintf '%070000d\\n' 0\n"
+	env := fakeEnv(t, map[string]string{
+		"yarn":    banner + "echo 'target@1.2.3'",
+		"uv":      banner + "echo 'target v1.2.3'",
+		"brew":    banner + "echo 'target 1.2.3'",
+		"python3": banner + "echo 'target==1.2.3'",
+		"code":    banner + "echo 'pub.target@1.2.3'",
+	})
+	for manager, found := range map[string]bool{
+		"yarn": env.nodeManagerHasPackage(agents.KindYarn, "target"),
+		"uv":   env.UvHas("target"),
+		"brew": env.BrewHas("target"),
+		"pip":  env.PipHas("target"),
+		"code": env.VscodeVersion("pub.target") == "1.2.3",
+	} {
+		if !found {
+			t.Errorf("%s stopped detecting packages after a long line", manager)
 		}
 	}
 }

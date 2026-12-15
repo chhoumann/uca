@@ -386,3 +386,17 @@ func TestRunAllOpenCodeAliasesUpdateOwningPackageOnce(t *testing.T) {
 		t.Fatalf("manager calls = %q", got)
 	}
 }
+
+func TestShouldShowUIRejectsNullDevice(t *testing.T) {
+	out, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	original := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = original }()
+	if shouldShowUI(options{}) {
+		t.Fatal("enabled terminal dashboard on null device")
+	}
+}

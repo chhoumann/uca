@@ -5,13 +5,13 @@
 package detect
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,35 +27,10 @@ const (
 	nativeHelpCheckTimeout  = 2 * time.Second
 )
 
-// lazy memoizes one value: the first get runs the loader bound at
-// construction, every later get returns that same value.
-type lazy[T any] struct {
-	once sync.Once
-	load func() T
-	v    T
-}
-
-func (l *lazy[T]) get() T {
-	l.once.Do(func() {
-		l.v = l.load()
-		l.load = nil
-	})
-	return l.v
-}
-
-// set forces the value without running the loader. Test hook; call before get.
-func (l *lazy[T]) set(v T) {
-	l.once.Do(func() {
-		l.v = v
-		l.load = nil
-	})
-}
-
 // nodeManager is one global node package manager's per-Env state.
 type nodeManager struct {
-	installed bool
-	binDir    lazy[string]
-	pkgs      lazy[map[string]bool]
+	binDir func() string
+	pkgs   func() map[string]bool
 }
 
 // nodeManagerDefs drives every per-kind dispatch for the global node package
@@ -151,11 +126,11 @@ type Env struct {
 
 	node map[string]*nodeManager // keyed by kind, see nodeManagerDefs
 
-	npmPrefixVal lazy[string]
-	uvTools      lazy[map[string]bool]
-	brewFormulae lazy[map[string]bool]
-	pipPkgs      lazy[map[string]bool]
-	codeExts     lazy[map[string]string]
+	npmPrefix    func() string
+	uvTools      func() map[string]bool
+	brewFormulae func() map[string]bool
+	pipPkgs      func() map[string]bool
+	codeExts     func() map[string]string
 
 	npmRegistry npmRegistryConfig
 
@@ -180,26 +155,19 @@ func New(ctx context.Context) *Env {
 		latestCache:  map[string]string{},
 		latestFlight: map[string]*latestFlight{},
 	}
-	e.npmPrefixVal.load = e.loadNpmPrefix
-	e.uvTools.load = e.loadUvTools
-	e.brewFormulae.load = e.loadBrewFormulae
-	e.pipPkgs.load = e.loadPipPkgs
-	e.codeExts.load = e.loadCodeExtensions
+	e.npmPrefix = sync.OnceValue(e.loadNpmPrefix)
+	e.uvTools = sync.OnceValue(e.loadUvTools)
+	e.brewFormulae = sync.OnceValue(e.loadBrewFormulae)
+	e.pipPkgs = sync.OnceValue(e.loadPipPkgs)
+	e.codeExts = sync.OnceValue(e.loadCodeExtensions)
 	for _, def := range nodeManagerDefs {
-		m := &nodeManager{installed: hasBinary(def.kind)}
-		m.binDir.load = func() string {
-			if !m.installed {
-				return ""
-			}
-			return def.binDir(e)
+		if !hasBinary(def.kind) {
+			continue
 		}
-		m.pkgs.load = func() map[string]bool {
-			if !m.installed {
-				return nil
-			}
-			return def.packages(e)
+		e.node[def.kind] = &nodeManager{
+			binDir: sync.OnceValue(func() string { return def.binDir(e) }),
+			pkgs:   sync.OnceValue(func() map[string]bool { return def.packages(e) }),
 		}
-		e.node[def.kind] = m
 	}
 	return e
 }
@@ -220,21 +188,21 @@ type PrewarmNeeds struct {
 func (e *Env) Prewarm(needs PrewarmNeeds) {
 	if needs.Node {
 		for _, m := range e.node {
-			go m.binDir.get()
-			go m.pkgs.get()
+			go m.binDir()
+			go m.pkgs()
 		}
 	}
 	if needs.Uv {
-		go e.uvTools.get()
+		go e.uvTools()
 	}
 	if needs.Brew {
-		go e.brewFormulae.get()
+		go e.brewFormulae()
 	}
 	if needs.Pip {
-		go e.pipPkgs.get()
+		go e.pipPkgs()
 	}
 	if needs.VSCode {
-		go e.codeExts.get()
+		go e.codeExts()
 	}
 }
 
@@ -294,20 +262,19 @@ func (e *Env) binaryPath(name string) string {
 
 // HasNodeManager reports whether the given node manager kind is installed.
 func (e *Env) HasNodeManager(kind string) bool {
-	m := e.node[kind]
-	return m != nil && m.installed
+	return e.node[kind] != nil
 }
 
 func (e *Env) nodeBinDir(kind string) string {
 	if m := e.node[kind]; m != nil {
-		return m.binDir.get()
+		return m.binDir()
 	}
 	return ""
 }
 
 func (e *Env) nodeManagerHasPackage(kind, pkg string) bool {
 	if m := e.node[kind]; m != nil {
-		return m.pkgs.get()[pkg]
+		return m.pkgs()[pkg]
 	}
 	return false
 }
@@ -411,13 +378,9 @@ func (e *Env) NodeManagerForPackage(pkg string) string {
 	return ""
 }
 
-// npmPrefix resolves npm's global prefix: from the environment / ~/.npmrc /
+// loadNpmPrefix resolves npm's global prefix: from the environment / ~/.npmrc /
 // the node binary's location when confidently derivable (see npmfs.go), else
 // from `npm prefix -g`.
-func (e *Env) npmPrefix() string {
-	return e.npmPrefixVal.get()
-}
-
 func (e *Env) loadNpmPrefix() string {
 	if prefix := npmPrefixFast(); prefix != "" {
 		return prefix
@@ -515,12 +478,7 @@ func binDirHasBinary(binDir, name string) bool {
 			filepath.Join(binDir, name+".bat"),
 		)
 	}
-	for _, candidate := range candidates {
-		if fileExists(candidate) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(candidates, fileExists)
 }
 
 func resolveSymlinkPath(path string) string {
@@ -536,16 +494,9 @@ func resolveSymlinkPath(path string) string {
 
 func parsePackageListOutput(out string) map[string]bool {
 	pkgs := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-		for _, token := range strings.Fields(line) {
-			if name := parsePackageFromToken(token); name != "" {
-				pkgs[name] = true
-			}
+	for token := range strings.FieldsSeq(out) {
+		if name := parsePackageFromToken(token); name != "" {
+			pkgs[name] = true
 		}
 	}
 	return pkgs
@@ -570,7 +521,7 @@ func parsePackageFromToken(token string) string {
 
 // UvHas reports whether a uv tool is installed.
 func (e *Env) UvHas(pkg string) bool {
-	return e.uvTools.get()[pkg]
+	return e.uvTools()[pkg]
 }
 
 func (e *Env) loadUvTools() map[string]bool {
@@ -578,25 +529,24 @@ func (e *Env) loadUvTools() map[string]bool {
 		return nil
 	}
 	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, detectCmdTimeout)
-	tools := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	return firstColumn(out)
+}
+
+// Both uv and brew list one installed package per line, name first.
+func firstColumn(out string) map[string]bool {
+	names := map[string]bool{}
+	for line := range strings.Lines(out) {
+		for name := range strings.FieldsSeq(line) {
+			names[name] = true
+			break
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		tools[fields[0]] = true
 	}
-	return tools
+	return names
 }
 
 // BrewHas reports whether a brew formula is installed.
 func (e *Env) BrewHas(formula string) bool {
-	return e.hasBrew && e.brewFormulae.get()[formula]
+	return e.hasBrew && e.brewFormulae()[formula]
 }
 
 func (e *Env) loadBrewFormulae() map[string]bool {
@@ -615,14 +565,7 @@ func (e *Env) loadBrewFormulae() map[string]bool {
 	if exitCode != 0 {
 		return nil
 	}
-	formulae := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		if fields := strings.Fields(scanner.Text()); len(fields) > 0 {
-			formulae[fields[0]] = true
-		}
-	}
-	return formulae
+	return firstColumn(out)
 }
 
 func normalizePipName(name string) string {
@@ -631,7 +574,7 @@ func normalizePipName(name string) string {
 
 // PipHas reports whether a pip package is installed (name-normalized).
 func (e *Env) PipHas(pkg string) bool {
-	return e.hasPython && e.pipPkgs.get()[normalizePipName(pkg)]
+	return e.hasPython && e.pipPkgs()[normalizePipName(pkg)]
 }
 
 func (e *Env) loadPipPkgs() map[string]bool {
@@ -646,11 +589,10 @@ func (e *Env) loadPipPkgs() map[string]bool {
 		return nil
 	}
 	pkgs := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if i := strings.Index(line, "=="); i > 0 {
-			pkgs[normalizePipName(line[:i])] = true
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if name, _, ok := strings.Cut(line, "=="); ok && name != "" {
+			pkgs[normalizePipName(name)] = true
 		}
 	}
 	return pkgs
@@ -658,13 +600,13 @@ func (e *Env) loadPipPkgs() map[string]bool {
 
 // VscodeHas reports whether a VS Code extension is installed.
 func (e *Env) VscodeHas(extID string) bool {
-	_, ok := e.codeExts.get()[extID]
+	_, ok := e.codeExts()[extID]
 	return ok
 }
 
 // VscodeVersion returns the installed version of a VS Code extension, or "".
 func (e *Env) VscodeVersion(extID string) string {
-	return e.codeExts.get()[extID]
+	return e.codeExts()[extID]
 }
 
 func (e *Env) loadCodeExtensions() map[string]string {
@@ -678,9 +620,8 @@ func (e *Env) loadCodeExtensions() map[string]string {
 	}
 	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{e.codeCmd, "--list-extensions", "--show-versions"}, detectCmdTimeout)
 	exts := map[string]string{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}

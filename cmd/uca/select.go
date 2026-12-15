@@ -3,7 +3,8 @@ package main
 
 import (
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/chhoumann/uca/internal/agents"
@@ -22,7 +23,7 @@ func knownAgentNames(all []agents.Agent) string {
 	for _, a := range all {
 		names = append(names, a.Name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return strings.Join(names, ", ")
 }
 
@@ -70,12 +71,7 @@ func filterAgents(all []agents.Agent, onlyRaw, skipRaw string) ([]agents.Agent, 
 		selected = append(selected, agent)
 	}
 
-	unknown := make([]string, 0, len(unknownSet))
-	for name := range unknownSet {
-		unknown = append(unknown, name)
-	}
-	sort.Strings(unknown)
-	return selected, unknown
+	return selected, slices.Sorted(maps.Keys(unknownSet))
 }
 
 func normalizeAgentList(items map[string]bool, known map[string]string) (map[string]bool, []string) {
@@ -97,8 +93,7 @@ func parseList(raw string) map[string]bool {
 	if strings.TrimSpace(raw) == "" {
 		return items
 	}
-	parts := strings.Split(raw, ",")
-	for _, part := range parts {
+	for part := range strings.SplitSeq(raw, ",") {
 		name := strings.ToLower(strings.TrimSpace(part))
 		if name == "" {
 			continue

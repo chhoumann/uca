@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -152,43 +151,30 @@ func cleanupNpmENotEmpty(output string) string {
 func extractNpmRenamePaths(output string) (string, string) {
 	var path string
 	var dest string
-	scanner := bufio.NewScanner(strings.NewReader(output))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "npm error path ") {
-			path = strings.TrimSpace(strings.TrimPrefix(line, "npm error path "))
-			continue
+	for line := range strings.Lines(output) {
+		line = strings.TrimSpace(line)
+		if value, ok := strings.CutPrefix(line, "npm error path "); ok {
+			path = strings.TrimSpace(value)
 		}
-		if strings.HasPrefix(line, "npm error dest ") {
-			dest = strings.TrimSpace(strings.TrimPrefix(line, "npm error dest "))
+		if value, ok := strings.CutPrefix(line, "npm error dest "); ok {
+			dest = strings.TrimSpace(value)
 		}
 	}
 	if path != "" && dest != "" {
 		return path, dest
 	}
-	scanner = bufio.NewScanner(strings.NewReader(output))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.Contains(line, "rename '") || !strings.Contains(line, "' -> '") {
+	for line := range strings.Lines(output) {
+		_, rename, ok := strings.Cut(line, "rename '")
+		if !ok {
 			continue
 		}
-		start := strings.Index(line, "rename '")
-		if start == -1 {
+		src, rest, ok := strings.Cut(rename, "' -> '")
+		if !ok {
 			continue
 		}
-		start += len("rename '")
-		mid := strings.Index(line[start:], "' -> '")
-		if mid == -1 {
-			continue
+		if dst, _, ok := strings.Cut(rest, "'"); ok {
+			return src, dst
 		}
-		path = line[start : start+mid]
-		rest := line[start+mid+len("' -> '"):]
-		end := strings.Index(rest, "'")
-		if end == -1 {
-			continue
-		}
-		dest = rest[:end]
-		break
 	}
 	return path, dest
 }
@@ -208,9 +194,5 @@ func isSafeNpmRenameTarget(path, dest string) bool {
 	if destBase == "." || destBase == ".." || base == "." || base == ".." {
 		return false
 	}
-	prefix := "." + base
-	if !strings.HasPrefix(destBase, prefix) {
-		return false
-	}
-	return true
+	return strings.HasPrefix(destBase, "."+base)
 }

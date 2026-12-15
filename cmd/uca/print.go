@@ -181,13 +181,11 @@ func buildReport(results []result, unknown []string, opts options) jsonReport {
 	return report
 }
 
-func printJSON(results []result, unknown []string, opts options) {
+func writeJSON(report any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(buildReport(results, unknown, opts)); err != nil {
-		fmt.Fprintf(os.Stderr, "uca: failed to encode JSON: %v\n", err)
-	}
+	return enc.Encode(report)
 }
 
 func printLogs(results []result, opts options) {
