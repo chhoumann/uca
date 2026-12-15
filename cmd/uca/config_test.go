@@ -106,3 +106,14 @@ func TestLoadConfigAgentsFromFile(t *testing.T) {
 		t.Fatalf("missing config: got %#v, err %v; want nil,nil", got, err)
 	}
 }
+
+func TestParseConfigAgentsTrailingData(t *testing.T) {
+	for _, suffix := range []string{" {}", " null", " garbage", " }"} {
+		if _, err := parseConfigAgents([]byte("{}"+suffix), "cfg"); err == nil {
+			t.Errorf("accepted trailing data %q after config", suffix)
+		}
+	}
+	if _, err := parseConfigAgents([]byte("{} \r\n\t"), "cfg"); err != nil {
+		t.Errorf("trailing whitespace rejected: %v", err)
+	}
+}

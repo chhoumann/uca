@@ -91,7 +91,7 @@ func main() {
 			// (unknown names) with a non-zero exit so it isn't mistaken for "all
 			// healthy".
 			if opts.JSON {
-				printCheckJSON(nil, unknown)
+				printJSONOrExit(buildCheckReport(nil, unknown))
 			} else {
 				fmt.Fprintln(os.Stdout, noSelectionMessage(unknown, all))
 			}
@@ -101,7 +101,7 @@ func main() {
 			return
 		}
 		if opts.JSON {
-			printJSON(nil, unknown, opts)
+			printJSONOrExit(buildReport(nil, unknown, opts))
 		} else {
 			fmt.Fprintln(os.Stdout, noSelectionMessage(unknown, all))
 			printSummary(nil, unknown)
@@ -129,7 +129,7 @@ func main() {
 		checkResults := runCheck(ctx, selected, env)
 		verCache.Save() // best-effort; a failed save just re-runs version reads next time
 		if opts.JSON {
-			printCheckJSON(checkResults, unknown)
+			printJSONOrExit(buildCheckReport(checkResults, unknown))
 		} else {
 			printCheck(checkResults, unknown, opts)
 		}
@@ -147,7 +147,7 @@ func main() {
 	verCache.Save() // best-effort; a failed save just re-runs version reads next time
 
 	if opts.JSON {
-		printJSON(results, unknown, opts)
+		printJSONOrExit(buildReport(results, unknown, opts))
 	} else {
 		if !uiEnabled {
 			printResults(results, opts)
@@ -167,6 +167,13 @@ func main() {
 		os.Exit(130)
 	}
 	if hasFailures(results) {
+		os.Exit(1)
+	}
+}
+
+func printJSONOrExit(report any) {
+	if err := writeJSON(report); err != nil {
+		fmt.Fprintf(os.Stderr, "uca: failed to write JSON: %v\n", err)
 		os.Exit(1)
 	}
 }

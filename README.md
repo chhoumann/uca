@@ -31,7 +31,7 @@ Options:
 - `-f, --force` run update commands even for agents already at the latest version
 - `--check` report which agents are outdated, do not update (exit 10 if any are)
 - `--explain` show detection details and chosen update method
-- `--json` emit machine-readable JSON
+- `--json` emit machine-readable JSON (exit 1 if the report cannot be written)
 - `--only <list>` comma-separated agent list to include (e.g. `claude,codex`)
 - `--skip <list>` comma-separated agent list to exclude
 - `--version` show version
@@ -107,7 +107,7 @@ When `uca` is run in a TTY, it shows a live status dashboard with progress, vers
 ## Custom agents (config)
 
 Define extra agents in `<user-config-dir>/uca/config.json` (or `$UCA_CONFIG`).
-Entries with the same name override built-ins:
+The file must contain a single JSON object. Entries with the same name override built-ins:
 
 ```json
 {"agents": [{

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,9 @@ func parseConfigAgents(data []byte, path string) ([]agents.Agent, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("parse config %s: unexpected data after JSON object", path)
 	}
 	for i, a := range cfg.Agents {
 		if strings.TrimSpace(a.Name) == "" {

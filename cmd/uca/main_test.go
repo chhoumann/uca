@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,5 +104,32 @@ func TestParseFlagsRejectsPositionalArgs(t *testing.T) {
 	}
 	if _, err := parseFlags([]string{"--only", "claude", "extra"}); err == nil {
 		t.Fatal("parseFlags() with trailing positional returned nil error, want error")
+	}
+}
+
+func TestJSONWriteFailure(t *testing.T) {
+	if mode := os.Getenv("UCA_TEST_JSON_MODE"); mode == "--dry-run" || mode == "--check" {
+		os.Args = []string{"uca", "--json", mode, "--only", "amp"}
+		main()
+		return
+	}
+	// A read-only stdout makes writes fail without depending on Linux's /dev/full.
+	out, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	for _, mode := range []string{"--dry-run", "--check"} {
+		for _, skip := range []string{"", "amp"} {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestJSONWriteFailure$")
+			cmd.Env = []string{"UCA_TEST_JSON_MODE=" + mode, "UCA_SKIP=" + skip, "UCA_NO_VERSION_CACHE=1"}
+			cmd.Stdout = out
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(stderr.String(), "JSON") {
+				t.Errorf("%s skip=%q: JSON write failure should exit 1 with a diagnostic, got %v, stderr %q", mode, skip, err, stderr.String())
+			}
+		}
 	}
 }

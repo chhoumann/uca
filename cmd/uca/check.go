@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -180,13 +179,4 @@ func buildCheckReport(results []checkResult, unknown []string) jsonCheckReport {
 		report.Summary[string(res.State)]++
 	}
 	return report
-}
-
-func printCheckJSON(results []checkResult, unknown []string) {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(buildCheckReport(results, unknown)); err != nil {
-		fmt.Fprintf(os.Stderr, "uca: failed to encode JSON: %v\n", err)
-	}
 }
