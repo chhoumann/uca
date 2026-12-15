@@ -169,3 +169,25 @@ func TestParsePackageFromToken(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectionAfterLongLine(t *testing.T) {
+	const banner = "#!/bin/sh\nprintf '%070000d\\n' 0\n"
+	env := fakeEnv(t, map[string]string{
+		"yarn":    banner + "echo 'target@1.2.3'",
+		"uv":      banner + "echo 'target v1.2.3'",
+		"brew":    banner + "echo 'target 1.2.3'",
+		"python3": banner + "echo 'target==1.2.3'",
+		"code":    banner + "echo 'pub.target@1.2.3'",
+	})
+	for manager, found := range map[string]bool{
+		"yarn": env.nodeManagerHasPackage(agents.KindYarn, "target"),
+		"uv":   env.UvHas("target"),
+		"brew": env.BrewHas("target"),
+		"pip":  env.PipHas("target"),
+		"code": env.VscodeVersion("pub.target") == "1.2.3",
+	} {
+		if !found {
+			t.Errorf("%s stopped detecting packages after a long line", manager)
+		}
+	}
+}

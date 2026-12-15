@@ -5,7 +5,6 @@
 package detect
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -536,16 +535,9 @@ func resolveSymlinkPath(path string) string {
 
 func parsePackageListOutput(out string) map[string]bool {
 	pkgs := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-		for _, token := range strings.Fields(line) {
-			if name := parsePackageFromToken(token); name != "" {
-				pkgs[name] = true
-			}
+	for token := range strings.FieldsSeq(out) {
+		if name := parsePackageFromToken(token); name != "" {
+			pkgs[name] = true
 		}
 	}
 	return pkgs
@@ -578,20 +570,19 @@ func (e *Env) loadUvTools() map[string]bool {
 		return nil
 	}
 	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, detectCmdTimeout)
-	tools := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	return firstColumn(out)
+}
+
+// Both uv and brew list one installed package per line, name first.
+func firstColumn(out string) map[string]bool {
+	names := map[string]bool{}
+	for line := range strings.Lines(out) {
+		for name := range strings.FieldsSeq(line) {
+			names[name] = true
+			break
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		tools[fields[0]] = true
 	}
-	return tools
+	return names
 }
 
 // BrewHas reports whether a brew formula is installed.
@@ -615,14 +606,7 @@ func (e *Env) loadBrewFormulae() map[string]bool {
 	if exitCode != 0 {
 		return nil
 	}
-	formulae := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		if fields := strings.Fields(scanner.Text()); len(fields) > 0 {
-			formulae[fields[0]] = true
-		}
-	}
-	return formulae
+	return firstColumn(out)
 }
 
 func normalizePipName(name string) string {
@@ -646,11 +630,10 @@ func (e *Env) loadPipPkgs() map[string]bool {
 		return nil
 	}
 	pkgs := map[string]bool{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if i := strings.Index(line, "=="); i > 0 {
-			pkgs[normalizePipName(line[:i])] = true
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if name, _, ok := strings.Cut(line, "=="); ok && name != "" {
+			pkgs[normalizePipName(name)] = true
 		}
 	}
 	return pkgs
@@ -678,9 +661,8 @@ func (e *Env) loadCodeExtensions() map[string]string {
 	}
 	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{e.codeCmd, "--list-extensions", "--show-versions"}, detectCmdTimeout)
 	exts := map[string]string{}
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}

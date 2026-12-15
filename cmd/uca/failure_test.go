@@ -350,3 +350,15 @@ func TestCleanupNpmENotEmpty(t *testing.T) {
 		t.Fatalf("cleanupNpmENotEmpty() did not remove %q", dest)
 	}
 }
+
+func TestNpmRenameAfterLongLine(t *testing.T) {
+	for _, message := range []string{
+		"npm error path /pkg\r\nnpm error dest /.pkg-temp",
+		"npm error rename '/pkg' -> '/.pkg-temp'",
+	} {
+		path, dest := extractNpmRenamePaths(strings.Repeat("x", 70000) + "\n" + message)
+		if path != "/pkg" || dest != "/.pkg-temp" {
+			t.Errorf("lost npm rename after a long line: got %q -> %q", path, dest)
+		}
+	}
+}
