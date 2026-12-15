@@ -11,7 +11,7 @@ brew install chhoumann/tap/uca
 
 ### Go install
 ```bash
-go install github.com/chhoumann/uca@latest
+go install github.com/chhoumann/uca/cmd/uca@latest
 ```
 
 ## Usage
@@ -152,6 +152,9 @@ skipped (missing): cursor
 ```
 
 ## Development
+
+Building from source requires Go 1.26 or later.
+
 ```bash
 go build ./cmd/uca
 ```
