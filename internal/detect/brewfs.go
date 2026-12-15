@@ -130,7 +130,7 @@ func tapFormulaVersion(tapsDirs []string, formula string) string {
 // formulaVersionLiteral extracts the first `version "x"` literal from formula
 // source, or "".
 func formulaVersionLiteral(src string) string {
-	for _, line := range strings.Split(src, "\n") {
+	for line := range strings.SplitSeq(src, "\n") {
 		line = strings.TrimSpace(line)
 		rest, ok := strings.CutPrefix(line, "version ")
 		if !ok {

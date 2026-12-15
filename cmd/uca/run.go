@@ -5,7 +5,7 @@ package main
 import (
 	"context"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -155,21 +155,13 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 	taskCh := make(chan updateTask, len(selected))
 	var workerWG sync.WaitGroup
 	if !opts.DryRun {
-		workerCount := effectiveConcurrency(opts, len(selected))
-		if workerCount > len(selected) && len(selected) > 0 {
-			workerCount = len(selected)
-		}
-		if workerCount < 1 {
-			workerCount = 1
-		}
-		workerWG.Add(workerCount)
-		for i := 0; i < workerCount; i++ {
-			go func() {
-				defer workerWG.Done()
+		workerCount := min(effectiveConcurrency(opts, len(selected)), len(selected))
+		for range workerCount {
+			workerWG.Go(func() {
 				for task := range taskCh {
 					runTask(ctx, task, env, opts, locker, events, results)
 				}
-			}()
+			})
 		}
 	}
 
@@ -179,9 +171,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 		if ctx.Err() != nil {
 			break // user interrupted during detection; stop scheduling more work
 		}
-		resolveWG.Add(1)
-		go func(i int, agent agents.Agent) {
-			defer resolveWG.Done()
+		resolveWG.Go(func() {
 			resolveSem <- struct{}{}
 			defer func() { <-resolveSem }()
 			resolved := agentspec.Resolve(agent, env)
@@ -235,7 +225,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 				}
 			}
 			works[i] = work
-		}(i, agent)
+		})
 	}
 	resolveWG.Wait()
 
@@ -275,7 +265,7 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 		if len(batchIndexes) == 0 {
 			continue
 		}
-		sort.Strings(pkgs)
+		slices.Sort(pkgs)
 		cmd := agentspec.NodeBatchUpdateCommand(kind, pkgs)
 		group := make([]agentWork, 0, len(indexes))
 		for _, idx := range batchIndexes {
@@ -415,9 +405,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 			}
 			before := prepared[i].Before
 			spec := work.nodePackageVersion
-			wg.Add(1)
-			go func(i int, before, pkg, spec string) {
-				defer wg.Done()
+			wg.Go(func() {
 				latest := env.NodeLatestVersion(previewCtx, kind, pkg, spec)
 				if latest == "" {
 					return
@@ -427,7 +415,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 					after = latest
 				}
 				prepared[i].After = after
-			}(i, before, pkg, spec)
+			})
 		}
 		wg.Wait()
 		cancel()
@@ -497,11 +485,9 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 	afters := make([]string, len(task.agents))
 	var afterWG sync.WaitGroup
 	for i, work := range task.agents {
-		afterWG.Add(1)
-		go func(i int, work agentWork) {
-			defer afterWG.Done()
+		afterWG.Go(func() {
 			afters[i] = getVersion(ctx, work.agent, env, work.method, work.versionCmd)
-		}(i, work)
+		})
 	}
 	afterWG.Wait()
 	for i, work := range task.agents {

@@ -345,10 +345,7 @@ func statusLabel(status string) string {
 }
 
 func fmtElapsed(d time.Duration) string {
-	total := int(d.Seconds())
-	if total < 0 {
-		total = 0
-	}
+	total := max(int(d.Seconds()), 0)
 	if total < 60 {
 		return fmt.Sprintf("%ds", total)
 	}

@@ -120,8 +120,7 @@ func TestNodeManagerForBinary(t *testing.T) {
 	t.Setenv("PATH", dir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm].installed = true
-	env.node[agents.KindNpm].binDir.set(dir)
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return dir }}
 
 	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)
@@ -145,8 +144,7 @@ func TestNodeManagerForBinarySymlink(t *testing.T) {
 	t.Setenv("PATH", binDir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm].installed = true
-	env.node[agents.KindNpm].binDir.set(targetDir)
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return targetDir }}
 
 	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)

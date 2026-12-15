@@ -70,9 +70,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, checkConcurrency)
 	for i, agent := range selected {
-		wg.Add(1)
-		go func(i int, agent agents.Agent) {
-			defer wg.Done()
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			resolved := agentspec.Resolve(agent, env)
@@ -92,7 +90,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			res.Latest = <-latestCh
 			res.State = compareVersions(res.Current, res.Latest)
 			results[i] = res
-		}(i, agent)
+		})
 	}
 	wg.Wait()
 	return results
