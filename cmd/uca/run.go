@@ -17,6 +17,8 @@ import (
 	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/vercache"
 	"github.com/chhoumann/uca/internal/version"
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/term"
 )
 
 const (
@@ -32,21 +34,7 @@ const versionCmdTimeout = 10 * time.Second
 var verCache *vercache.Cache
 
 func shouldShowUI(opts options) bool {
-	if opts.Quiet || opts.JSON {
-		return false
-	}
-	if !isTTY(os.Stdout) {
-		return false
-	}
-	return true
-}
-
-func isTTY(file *os.File) bool {
-	stat, err := file.Stat()
-	if err != nil {
-		return false
-	}
-	return (stat.Mode() & os.ModeCharDevice) != 0
+	return !opts.Quiet && !opts.JSON && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 func runAll(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options, uiEnabled bool) []result {
@@ -601,9 +589,7 @@ func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env,
 	nameWidth := 0
 	for i, agent := range selected {
 		rows[i] = ui.Row{Name: agent.Name, Status: agents.StatusPending, Visible: false}
-		if len(agent.Name) > nameWidth {
-			nameWidth = len(agent.Name)
-		}
+		nameWidth = max(nameWidth, runewidth.StringWidth(agent.Name))
 	}
 
 	renderer := ui.NewRenderer(os.Stdout)

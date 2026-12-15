@@ -272,7 +272,6 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 	status := displayStatus(row)
 	label := statusLabel(status)
 	iconPlain := statusIcon(status, row.Start, r.UseUnicode)
-	iconColored := colorize(iconPlain, status, r.UseColor)
 
 	version := "--"
 	elapsed := "--"
@@ -303,7 +302,7 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 	}
 
 	if explain && info == "" && row.Method != "" {
-		info = MethodLabel(row.Method)
+		info = row.Method
 	}
 
 	if status == statusDryRun {
@@ -314,26 +313,14 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 		info = " (" + info + ")"
 	}
 
-	line := fmt.Sprintf("%-*s %s %-9s %s %6s%s", nameWidth, row.Name, iconPlain, label, version, elapsed, info)
-	line = r.fitLine(line)
-	if iconPlain != iconColored {
-		line = recolorIcon(line, nameWidth, iconPlain, iconColored)
+	prefix := runewidth.FillRight(row.Name, nameWidth) + " "
+	line := r.fitLine(fmt.Sprintf("%s%s %-9s %s %6s%s", prefix, iconPlain, label, version, elapsed, info))
+	// Color only an intact icon. The ASCII pending icon is also the first
+	// character of the ellipsis when truncation falls just before it.
+	if r.UseColor && strings.HasPrefix(strings.TrimSuffix(line, r.ellipsis()), prefix+iconPlain) {
+		return prefix + colorize(iconPlain, status) + line[len(prefix)+len(iconPlain):]
 	}
 	return line
-}
-
-// recolorIcon wraps the status icon in its colored form at its known position
-// (immediately after the name column and one space) rather than at the first
-// textual match. A blind strings.Replace would corrupt rows whose name contains
-// the plain icon token, e.g. the "dr" dry-run icon inside "droid" or the "x"
-// failed icon inside "codex" on ASCII (non-unicode) terminals.
-func recolorIcon(line string, nameWidth int, iconPlain, iconColored string) string {
-	start := nameWidth + 1
-	if start+len(iconPlain) <= len(line) && line[start:start+len(iconPlain)] == iconPlain {
-		return line[:start] + iconColored + line[start+len(iconPlain):]
-	}
-	// Fallback (e.g. if the line was truncated before the icon): best effort.
-	return strings.Replace(line, iconPlain, iconColored, 1)
 }
 
 // displayStatus derives the one semantic status a row is presented as:
@@ -383,31 +370,8 @@ func (r *Renderer) fitLine(line string) string {
 		return line
 	}
 	line = strings.TrimRight(line, "\n")
-	w := runewidth.StringWidth(line)
-	if w > width {
-		ellipsis := r.ellipsis()
-		ellipsisWidth := runewidth.StringWidth(ellipsis)
-		target := width - ellipsisWidth
-		if target < 0 {
-			target = 0
-		}
-		var b strings.Builder
-		current := 0
-		for _, c := range line {
-			cw := runewidth.RuneWidth(c)
-			if current+cw > target {
-				break
-			}
-			b.WriteRune(c)
-			current += cw
-		}
-		line = b.String() + ellipsis
-		w = current + ellipsisWidth
-	}
-	if pad := width - w; pad > 0 {
-		line += strings.Repeat(" ", pad)
-	}
-	return line
+	tail := runewidth.Truncate(r.ellipsis(), width, "")
+	return runewidth.FillRight(runewidth.Truncate(line, width, tail), width)
 }
 
 // statusIcon picks the icon glyph for a display status; start feeds the
@@ -456,36 +420,7 @@ func statusIcon(status string, start time.Time, unicode bool) string {
 	}
 }
 
-// MethodLabel maps an update method kind to its short display label.
-func MethodLabel(method string) string {
-	switch method {
-	case agents.KindNative:
-		return "native"
-	case agents.KindBun:
-		return "bun"
-	case agents.KindBrew:
-		return "brew"
-	case agents.KindNpm:
-		return "npm"
-	case agents.KindPnpm:
-		return "pnpm"
-	case agents.KindYarn:
-		return "yarn"
-	case agents.KindPip:
-		return "pip"
-	case agents.KindUv:
-		return "uv"
-	case agents.KindVSCode:
-		return "vscode"
-	default:
-		return method
-	}
-}
-
-func colorize(text, status string, enabled bool) string {
-	if !enabled {
-		return text
-	}
+func colorize(text, status string) string {
 	code := ""
 	switch status {
 	case agents.StatusPending:

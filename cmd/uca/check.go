@@ -13,8 +13,8 @@ import (
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
-	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/version"
+	"github.com/mattn/go-runewidth"
 )
 
 type checkState string
@@ -111,9 +111,7 @@ func hasOutdated(results []checkResult) bool {
 func printCheck(results []checkResult, unknown []string, opts options) {
 	nameWidth := 0
 	for _, res := range results {
-		if len(res.Agent.Name) > nameWidth {
-			nameWidth = len(res.Agent.Name)
-		}
+		nameWidth = max(nameWidth, runewidth.StringWidth(res.Agent.Name))
 	}
 	upToDate, outdated, unknownCnt, missing := []string{}, []string{}, []string{}, []string{}
 	for _, res := range results {
@@ -136,9 +134,9 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Explain && res.Method != "" {
-			detail = fmt.Sprintf("%s [%s]", detail, ui.MethodLabel(res.Method))
+			detail = fmt.Sprintf("%s [%s]", detail, res.Method)
 		}
-		fmt.Fprintf(os.Stdout, "%-*s  %s\n", nameWidth, res.Agent.Name, detail)
+		fmt.Fprintf(os.Stdout, "%s  %s\n", runewidth.FillRight(res.Agent.Name, nameWidth), detail)
 	}
 	printSummaryLine("outdated", outdated)
 	printSummaryLine("up-to-date", upToDate)
