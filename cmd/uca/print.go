@@ -200,7 +200,8 @@ func printLogs(results []result, opts options) {
 	order := []string{}
 
 	for _, res := range results {
-		if res.Status != agents.StatusFailed && !(opts.Verbose && res.Status == agents.StatusUpdated) {
+		showVerbose := opts.Verbose && (res.Status == agents.StatusUpdated || (res.Status == agents.StatusUnchanged && strings.TrimSpace(res.Log) != ""))
+		if res.Status != agents.StatusFailed && !showVerbose {
 			continue
 		}
 		key := res.UpdateCmd + "\n" + res.Status + "\n" + res.Log

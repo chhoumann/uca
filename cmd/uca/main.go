@@ -106,6 +106,9 @@ func main() {
 			fmt.Fprintln(os.Stdout, noSelectionMessage(unknown, all))
 			printSummary(nil, unknown)
 		}
+		if len(unknown) > 0 {
+			os.Exit(2)
+		}
 		return
 	}
 
@@ -119,9 +122,14 @@ func main() {
 	// Start the "latest version" lookups now so the network round-trip overlaps
 	// detection instead of following it. Every mode consumes them: dry-run/check
 	// and the live UI display them, and the update path uses them to skip
-	// commands for agents provably already at latest.
-	env.PrefetchLatest(ctx, nodePackages(selected))
-	env.PrefetchMarketplaceLatest(ctx, extensionIDs(selected))
+	// commands for agents provably already at latest. Skip when the relevant
+	// manager/CLI isn't present so we don't fire unused network requests.
+	if env.HasAnyNodeManager() {
+		env.PrefetchLatest(ctx, nodePackages(selected))
+	}
+	if env.CodeCmd() != "" {
+		env.PrefetchMarketplaceLatest(ctx, extensionIDs(selected))
+	}
 
 	verCache = vercache.Open()
 
@@ -256,7 +264,7 @@ func applyEnvDefaults(opts *options, fs *flag.FlagSet) {
 			opts.Skip = v
 		}
 	}
-	if !set["serial"] && envIsTrue(os.Getenv("UCA_SERIAL")) {
+	if !set["serial"] && !set["p"] && !set["parallel"] && envIsTrue(os.Getenv("UCA_SERIAL")) {
 		opts.Serial = true
 	}
 	if !set["safe"] && envIsTrue(os.Getenv("UCA_SAFE")) {
@@ -283,6 +291,9 @@ func validateOptions(opts options) error {
 	if opts.Concurrency < 0 {
 		return errors.New("--concurrency must be >= 0")
 	}
+	if opts.Timeout < 0 {
+		return errors.New("--timeout must be >= 0")
+	}
 	return nil
 }
 
@@ -300,7 +311,7 @@ Options:
   -p, --parallel    run updates in parallel (default)
       --serial      run updates sequentially
       --safe        safer execution (limits concurrency)
-      --timeout D   timeout per update command (0 disables, default 15m)
+      --timeout D     timeout per update command (0 disables, default 15m)
       --concurrency N max concurrent update commands (0 disables)
   -v, --verbose     show update command output for each agent
   -q, --quiet       suppress per-agent version lines (summary only)

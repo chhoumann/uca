@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,5 +85,19 @@ func TestJSONStatus(t *testing.T) {
 				t.Fatalf("jsonStatus(%+v) = %q, want %q", tt.res, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPrintLogsVerboseIncludesUnchangedWithOutput(t *testing.T) {
+	results := []result{
+		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusUnchanged, UpdateCmd: "claude update", Log: "already up to date"},
+		{Agent: agents.Agent{Name: "codex"}, Status: agents.StatusUnchanged, UpdateCmd: "npm install -g @openai/codex@latest", Log: ""},
+	}
+	out := captureStdout(t, func() { printLogs(results, options{Verbose: true}) })
+	if !strings.Contains(out, "==> claude\nalready up to date") {
+		t.Fatalf("verbose printLogs missed unchanged agent with output: %q", out)
+	}
+	if strings.Contains(out, "codex") {
+		t.Fatalf("verbose printLogs should skip unchanged agent with no output: %q", out)
 	}
 }

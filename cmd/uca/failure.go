@@ -100,7 +100,7 @@ func shouldRetryNpm(args []string, output string) bool {
 	if strings.Contains(output, "errno -66") {
 		return true
 	}
-	if strings.Contains(output, "directory not empty") {
+	if strings.Contains(strings.ToLower(output), "directory not empty") {
 		return true
 	}
 	return false
