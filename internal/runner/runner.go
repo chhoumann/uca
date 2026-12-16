@@ -42,6 +42,9 @@ func RunStdout(ctx context.Context, args []string, timeout time.Duration) (strin
 // trace, and exit-code classification handling. combined selects whether stderr
 // is captured alongside stdout or discarded.
 func run(ctx context.Context, args []string, timeout time.Duration, combined bool) (string, int, time.Duration, error) {
+	if len(args) == 0 || args[0] == "" {
+		return "", 1, 0, errors.New("empty command")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
