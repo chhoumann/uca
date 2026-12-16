@@ -34,3 +34,15 @@ func TestReadCodeExtensions(t *testing.T) {
 		t.Fatal("missing manifest must return nil (fall back to CLI)")
 	}
 }
+
+func TestReadCodeExtensionsNormalizesCase(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `[{"identifier":{"id":"rooveterinaryinc.roo-cline"},"version":"3.10.0"}]`
+	if err := os.WriteFile(filepath.Join(dir, "extensions.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := readCodeExtensions(dir)
+	if got["rooveterinaryinc.roo-cline"] != "3.10.0" {
+		t.Fatalf("readCodeExtensions = %v, want lowercase key", got)
+	}
+}

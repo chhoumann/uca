@@ -73,8 +73,8 @@ var nodeManagerDefs = []struct {
 	},
 	{
 		kind:     agents.KindBun,
-		binDir:   cmdBinDir("bun", "pm", "bin", "-g"),
-		packages: cmdPackageList("bun", "pm", "ls", "-g"),
+		binDir:   (*Env).loadBunBin,
+		packages: (*Env).loadBunPkgs,
 		// `bun info` needs `-g` to work outside of a JS project.
 		latestArgs: func(pkg, spec string) []string {
 			return []string{"bun", "info", "-g", pkg + "@" + versionSpec(spec), "version", "--json"}
@@ -91,15 +91,26 @@ var nodeManagerDefs = []struct {
 	},
 }
 
-// cmdBinDir builds a bin-dir loader that runs one command and trims its output.
+// cmdBinDir builds a bin-dir loader that runs one command and returns the last
+// non-empty trimmed line (so leading notice banners don't break path matching).
 func cmdBinDir(args ...string) func(*Env) string {
 	return func(e *Env) string {
 		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, detectCmdTimeout)
 		if exitCode != 0 {
 			return ""
 		}
-		return strings.TrimSpace(out)
+		return lastNonEmptyLine(out)
 	}
+}
+
+func lastNonEmptyLine(out string) string {
+	last := ""
+	for line := range strings.Lines(out) {
+		if s := strings.TrimSpace(line); s != "" {
+			last = s
+		}
+	}
+	return last
 }
 
 // cmdPackageList builds a package-list loader that runs one command and parses
@@ -130,7 +141,10 @@ type Env struct {
 	uvTools      func() map[string]bool
 	brewFormulae func() map[string]bool
 	pipPkgs      func() map[string]bool
-	codeExts     func() map[string]string
+
+	codeExtsMu     sync.Mutex
+	codeExtsLoaded bool
+	codeExts       map[string]string
 
 	npmRegistry npmRegistryConfig
 
@@ -159,7 +173,6 @@ func New(ctx context.Context) *Env {
 	e.uvTools = sync.OnceValue(e.loadUvTools)
 	e.brewFormulae = sync.OnceValue(e.loadBrewFormulae)
 	e.pipPkgs = sync.OnceValue(e.loadPipPkgs)
-	e.codeExts = sync.OnceValue(e.loadCodeExtensions)
 	for _, def := range nodeManagerDefs {
 		if !hasBinary(def.kind) {
 			continue
@@ -202,7 +215,7 @@ func (e *Env) Prewarm(needs PrewarmNeeds) {
 		go e.pipPkgs()
 	}
 	if needs.VSCode {
-		go e.codeExts()
+		go e.getCodeExts()
 	}
 }
 
@@ -265,6 +278,12 @@ func (e *Env) HasNodeManager(kind string) bool {
 	return e.node[kind] != nil
 }
 
+// HasAnyNodeManager reports whether at least one global node package manager
+// (npm, pnpm, yarn, or bun) is installed.
+func (e *Env) HasAnyNodeManager() bool {
+	return len(e.node) > 0
+}
+
 func (e *Env) nodeBinDir(kind string) string {
 	if m := e.node[kind]; m != nil {
 		return m.binDir()
@@ -299,12 +318,22 @@ func (e *Env) NodeManagerForBinary(name string) string {
 	} else {
 		resolvedBinDir = resolveSymlinkPath(binDir)
 	}
-	matches := []string{}
-	for _, def := range nodeManagerDefs {
+	// Probe installed node managers' global bin dirs concurrently so even
+	// non-prewarmed callers pay max(managers) instead of their serial sum.
+	dirs := make([]string, len(nodeManagerDefs))
+	var wg sync.WaitGroup
+	for i, def := range nodeManagerDefs {
 		if !e.HasNodeManager(def.kind) {
 			continue
 		}
-		dir := e.nodeBinDir(def.kind)
+		wg.Go(func() {
+			dirs[i] = e.nodeBinDir(def.kind)
+		})
+	}
+	wg.Wait()
+	matches := []string{}
+	for i, def := range nodeManagerDefs {
+		dir := dirs[i]
 		if dir == "" {
 			continue
 		}
@@ -363,12 +392,20 @@ func (e *Env) NodeManagerForPackage(pkg string) string {
 	if pkg == "" {
 		return ""
 	}
-	matches := []string{}
-	for _, def := range nodeManagerDefs {
+	found := make([]bool, len(nodeManagerDefs))
+	var wg sync.WaitGroup
+	for i, def := range nodeManagerDefs {
 		if !e.HasNodeManager(def.kind) {
 			continue
 		}
-		if e.nodeManagerHasPackage(def.kind, pkg) {
+		wg.Go(func() {
+			found[i] = e.nodeManagerHasPackage(def.kind, pkg)
+		})
+	}
+	wg.Wait()
+	matches := []string{}
+	for i, def := range nodeManagerDefs {
+		if found[i] {
 			matches = append(matches, def.kind)
 		}
 	}
@@ -461,6 +498,30 @@ func (e *Env) loadPnpmPkgs() map[string]bool {
 	return pkgs
 }
 
+func (e *Env) loadBunBin() string {
+	if binDir, _ := bunDirsFast(); binDir != "" {
+		return binDir
+	}
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "bin", "-g"}, detectCmdTimeout)
+	if exitCode != 0 {
+		return ""
+	}
+	return lastNonEmptyLine(out)
+}
+
+func (e *Env) loadBunPkgs() map[string]bool {
+	if _, globalDir := bunDirsFast(); globalDir != "" {
+		if pkgs := bunPackagesFast(globalDir); pkgs != nil {
+			return pkgs
+		}
+	}
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "ls", "-g"}, detectCmdTimeout)
+	if exitCode != 0 {
+		return nil
+	}
+	return parsePackageListOutput(out)
+}
+
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
@@ -519,17 +580,31 @@ func parsePackageFromToken(token string) string {
 	return token[:idx]
 }
 
-// UvHas reports whether a uv tool is installed.
+// UvHas reports whether a uv tool is installed (name-normalized).
 func (e *Env) UvHas(pkg string) bool {
-	return e.uvTools()[pkg]
+	return e.uvTools()[normalizePipName(pkg)]
 }
 
 func (e *Env) loadUvTools() map[string]bool {
 	if !e.hasUv {
 		return nil
 	}
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, detectCmdTimeout)
-	return firstColumn(out)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, detectCmdTimeout)
+	if exitCode != 0 {
+		return nil
+	}
+	names := map[string]bool{}
+	for line := range strings.Lines(out) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		for name := range strings.FieldsSeq(trimmed) {
+			names[normalizePipName(name)] = true
+			break
+		}
+	}
+	return names
 }
 
 // Both uv and brew list one installed package per line, name first.
@@ -598,15 +673,34 @@ func (e *Env) loadPipPkgs() map[string]bool {
 	return pkgs
 }
 
-// VscodeHas reports whether a VS Code extension is installed.
+// VscodeHas reports whether a VS Code extension is installed (case-insensitive).
 func (e *Env) VscodeHas(extID string) bool {
-	_, ok := e.codeExts()[extID]
+	_, ok := e.getCodeExts()[strings.ToLower(strings.TrimSpace(extID))]
 	return ok
 }
 
 // VscodeVersion returns the installed version of a VS Code extension, or "".
 func (e *Env) VscodeVersion(extID string) string {
-	return e.codeExts()[extID]
+	return e.getCodeExts()[strings.ToLower(strings.TrimSpace(extID))]
+}
+
+func (e *Env) getCodeExts() map[string]string {
+	e.codeExtsMu.Lock()
+	defer e.codeExtsMu.Unlock()
+	if !e.codeExtsLoaded {
+		e.codeExts = e.loadCodeExtensions()
+		e.codeExtsLoaded = true
+	}
+	return e.codeExts
+}
+
+// RefreshCodeExtensions clears the cached VS Code extensions map so subsequent
+// version lookups reflect extensions updated during this run.
+func (e *Env) RefreshCodeExtensions() {
+	e.codeExtsMu.Lock()
+	e.codeExts = nil
+	e.codeExtsLoaded = false
+	e.codeExtsMu.Unlock()
 }
 
 func (e *Env) loadCodeExtensions() map[string]string {
@@ -629,7 +723,11 @@ func (e *Env) loadCodeExtensions() map[string]string {
 		if idx <= 0 {
 			continue
 		}
-		exts[line[:idx]] = line[idx+1:]
+		id := strings.ToLower(strings.TrimSpace(line[:idx]))
+		if id == "" {
+			continue
+		}
+		exts[id] = strings.TrimSpace(line[idx+1:])
 	}
 	return exts
 }

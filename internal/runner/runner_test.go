@@ -55,3 +55,14 @@ func TestRunCanceled(t *testing.T) {
 		t.Fatalf("code=%d, want ExitCodeCanceled (%d)", code, ExitCodeCanceled)
 	}
 }
+
+func TestRunEmptyArgsDoesNotPanic(t *testing.T) {
+	_, code, _, err := Run(context.Background(), nil, time.Second)
+	if err == nil || code != 1 {
+		t.Fatalf("Run(nil) = code %d, err %v; want code 1 and error", code, err)
+	}
+	_, code, _, err = RunStdout(context.Background(), []string{""}, time.Second)
+	if err == nil || code != 1 {
+		t.Fatalf("RunStdout([\"\"]) = code %d, err %v; want code 1 and error", code, err)
+	}
+}

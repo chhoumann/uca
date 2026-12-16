@@ -18,6 +18,10 @@ func TestParseOutput(t *testing.T) {
 		{name: "four_component_version_line", out: "INFO something\n1.2.3.4\n", want: "1.2.3.4"},
 		{name: "v_prefixed_prerelease_line", out: "banner text\nv0.90.0-alpha.5\n", want: "v0.90.0-alpha.5"},
 		{name: "skips_blank_lines", out: "\n\n1.4.0\n\n", want: "1.4.0"},
+		{name: "strips_ansi_sequences", out: "\x1b[32mv2.3.4\x1b[0m\n", want: "v2.3.4"},
+		{name: "leading_warning_before_labeled_version", out: "(node:12345) ExperimentalWarning: SQLite is experimental\ncodex-cli 0.178.0\n", want: "codex-cli 0.178.0"},
+		{name: "labeled_version_before_update_banner", out: "claude 2.1.19\nUpdate available: 2.2.0\n", want: "claude 2.1.19"},
+		{name: "uppercase_V_four_part", out: "banner\nV1.2.3.4\n", want: "V1.2.3.4"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -37,6 +41,8 @@ func TestExtractToken(t *testing.T) {
 		{in: "", want: "", ok: false},
 		{in: "codex-cli 0.90.0-alpha.5", want: "0.90.0-alpha.5", ok: true},
 		{in: "v2.0.1", want: "v2.0.1", ok: true},
+		{in: "tool 1.2.3.4", want: "1.2.3.4", ok: true},
+		{in: "\x1b[36mV1.2.3\x1b[0m", want: "V1.2.3", ok: true},
 		{in: "no version here", want: "", ok: false},
 	}
 	for _, tt := range tests {
@@ -57,6 +63,8 @@ func TestSame(t *testing.T) {
 		{a: "codex-cli 0.90.0", b: "codex-cli 0.90.0", want: true},
 		{a: "codex-cli 0.90.0", b: "codex-cli 0.98.0", want: false},
 		{a: "2026.07.01-41b2de7", b: "2026.07.02-9c1f0aa", want: false},
+		{a: "tool 1.2.3.4", b: "tool 1.2.3.5", want: false},
+		{a: "tool 1.2.3.4", b: "tool 1.2.3.4 [stable]", want: true},
 		{a: "unknown", b: "unknown", want: true},
 		{a: "unknown", b: "1.2.3", want: false},
 		{a: "", b: "1.2.3", want: false},
@@ -76,6 +84,8 @@ func TestFormatWithToken(t *testing.T) {
 	}{
 		{before: "codex-cli 0.90.0-alpha.5", newVer: "0.98.0", want: "codex-cli 0.98.0"},
 		{before: "v2.0.1", newVer: "2.0.2", want: "v2.0.2"},
+		{before: "V2.0.1", newVer: "2.0.2", want: "V2.0.2"},
+		{before: "tool 1.2.3.4", newVer: "1.2.3.5", want: "tool 1.2.3.5"},
 		{before: "unknown", newVer: "1.2.3", want: "1.2.3"},
 		{before: "", newVer: "1.2.3", want: "1.2.3"},
 	}
@@ -95,6 +105,7 @@ func TestParseLatest(t *testing.T) {
 		{name: "bare", out: "0.141.0\n", want: "0.141.0"},
 		{name: "quoted", out: "\"0.79.9\"\n", want: "0.79.9"},
 		{name: "v_prefix", out: "v2.0.1\n", want: "v2.0.1"},
+		{name: "ansi_colored", out: "\x1b[32m0.141.0\x1b[0m\n", want: "0.141.0"},
 		{name: "banner_then_version", out: "npm notice using safe-chain\n0.141.0\n", want: "0.141.0"},
 		{name: "version_then_trailing_banner", out: "0.141.0\nnpm notice update available\n", want: "0.141.0"},
 		{name: "version_then_versioned_banner", out: "0.141.0\nnpm notice New major version 10.0.0 -> 11.5.2\n", want: "0.141.0"},
@@ -175,6 +186,9 @@ func TestCompare(t *testing.T) {
 		{"1.0.0-beta.11", "1.0.0-rc.1", -1},
 		{"1.0.0-rc.1", "1.0.0-rc.1", 0},
 		{"1.0.0-rc.1+build.5", "1.0.0-rc.1", 0},
+		{"V2.0.0", "1.9.9", 1},
+		{"V1.2.3", "v1.2.3", 0},
+		{"1.2.3.4", "1.2.3.5", -1},
 	}
 	sign := func(n int) int {
 		switch {

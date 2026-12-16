@@ -31,11 +31,30 @@ Options:
 - `-f, --force` run update commands even for agents already at the latest version
 - `--check` report which agents are outdated, do not update (exit 10 if any are)
 - `--explain` show detection details and chosen update method
-- `--json` emit machine-readable JSON (exit 1 if the report cannot be written)
+- `--json` emit machine-readable JSON (implies no live UI; exit 1 if the report cannot be written)
 - `--only <list>` comma-separated agent list to include (e.g. `claude,codex`)
 - `--skip <list>` comma-separated agent list to exclude
 - `--version` show version
 - `-h, --help` show usage
+
+### Environment variables
+
+Flags override environment defaults:
+- `UCA_TIMEOUT` default for `--timeout` (e.g. `5m`, `0`)
+- `UCA_CONCURRENCY` default for `--concurrency`
+- `UCA_ONLY` / `UCA_SKIP` default agent selection lists
+- `UCA_SERIAL` / `UCA_SAFE` set to `1`/`true`/`yes`/`on` to enable `--serial` or `--safe` (`-p`/`--parallel` overrides `UCA_SERIAL`)
+- `UCA_CONFIG` custom path to `config.json` (defaults to `<user-config-dir>/uca/config.json`)
+- `UCA_NO_REGISTRY_HTTP=1` disable direct npm/VS Code Marketplace HTTP lookups (fall back to package-manager CLIs)
+- `UCA_NO_VERSION_CACHE=1` disable persistent version-command caching
+
+### Exit codes
+
+- `0` success (all updates succeeded/unchanged/skipped, or no outdated agents in `--check`)
+- `1` one or more agent updates failed, or `--json` output could not be written
+- `2` invalid flags, unexpected positional arguments, invalid config, or `--only` matched zero agents due to unknown names
+- `10` one or more agents are outdated (`--check` mode)
+- `130` interrupted (`SIGINT` / `SIGTERM`)
 
 Agents are selected with `--only`/`--skip`; positional arguments are rejected
 (`uca claude` exits with an error instead of silently updating everything).
@@ -92,7 +111,7 @@ uca --explain
 - roocode (VS Code extension `RooVeterinaryInc.roo-cline`)
 - aider (uv tool `aider-chat` or pip `aider-chat`)
 - pi (npm/pnpm/yarn/bun `@earendil-works/pi-coding-agent`)
-- omp (Homebrew `omp`, bun `@oh-my-pi/pi-coding-agent`, or `omp update`)
+- omp (`omp update`, falling back to Homebrew `omp` or bun `@oh-my-pi/pi-coding-agent`)
 - grok (npm/pnpm/yarn/bun `@xai-official/grok` or `grok update`)
 - muse (Muse launcher self-update)
 - antigravity (`agy update`)
@@ -150,6 +169,12 @@ updated: amp claude codex opencode
 unchanged: gemini
 skipped (missing): cursor
 ```
+
+### JSON output (`--json`)
+
+Update and dry-run runs emit `{ "dryRun": bool, "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `status` (`updated`, `unchanged`, `skipped`, `failed`, `dry-run`, or `unknown`), `durationSeconds`, and optional `method`, `reason`, `before`, `after`, `updateCmd`, and `explain`.
+
+`--check --json` emits `{ "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `state` (`up-to-date`, `outdated`, `unknown`, or `missing`), and optional `method`, `current`, `latest`, `reason`, and `explain`.
 
 ## Development
 

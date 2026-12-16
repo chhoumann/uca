@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/mattn/go-runewidth"
 )
 
 func TestFormatRowUpdatingShowsTargetVersion(t *testing.T) {
@@ -195,5 +196,33 @@ func TestFormatRowColorsOnlyVisibleIcon(t *testing.T) {
 	r.Width = 9
 	if got := r.formatRow(row, 5, false); got != "droid ..." {
 		t.Errorf("truncated pending icon colored the ellipsis: %q", got)
+	}
+}
+
+func TestSpinnerGlyphHandlesNegativeElapsed(t *testing.T) {
+	if got := spinnerGlyph(-5*time.Second, true); got == "" {
+		t.Fatal("spinnerGlyph(negative, unicode) returned empty")
+	}
+	if got := spinnerGlyph(-5*time.Second, false); got == "" {
+		t.Fatal("spinnerGlyph(negative, ascii) returned empty")
+	}
+}
+
+func TestFitLineSanitizesControlCharsAndANSI(t *testing.T) {
+	r := Renderer{Width: 16, UseUnicode: true}
+	got := r.fitLine("\x1b[32magent\t1.0\r\nnoise\x1b[0m")
+	if strings.ContainsAny(got, "\x1b\t\r\n") {
+		t.Fatalf("fitLine leaked control/ANSI chars: %q", got)
+	}
+	if w := runewidth.StringWidth(got); w != 16 {
+		t.Fatalf("fitLine width = %d, want 16 (%q)", w, got)
+	}
+	// Narrow CJK/emoji widths never exceed renderer width.
+	for _, width := range []int{1, 2, 3, 5, 10, 20} {
+		r := Renderer{Width: width, UseUnicode: true}
+		out := r.fitLine("測試エージェント 👩‍💻 \x1b[31m1.2.3\x1b[0m")
+		if w := runewidth.StringWidth(out); w != width {
+			t.Errorf("width=%d: got cell width %d (%q)", width, w, out)
+		}
 	}
 }

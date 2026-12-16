@@ -243,3 +243,14 @@ func TestVSCodeMarketplaceLatestKillSwitch(t *testing.T) {
 		t.Fatalf("kill switch must disable marketplace lookups, got %q", got)
 	}
 }
+
+func TestRegistryForPackageHonorsUppercaseEnvVar(t *testing.T) {
+	t.Setenv("UCA_NO_REGISTRY_HTTP", "")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("npm_config_registry", "")
+	t.Setenv("NPM_CONFIG_REGISTRY", "https://upper.example.com")
+	reg, ok := New(context.Background()).registryForPackage("pkg")
+	if !ok || reg != "https://upper.example.com" {
+		t.Fatalf("registryForPackage = %q,%v want https://upper.example.com,true", reg, ok)
+	}
+}

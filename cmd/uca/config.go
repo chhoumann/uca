@@ -94,7 +94,7 @@ func parseConfigAgents(data []byte, path string) ([]agents.Agent, error) {
 func validateStrategy(a agents.Agent, s agents.UpdateStrategy) error {
 	switch s.Kind {
 	case agents.KindNative:
-		if len(s.Command) == 0 {
+		if len(s.Command) == 0 || strings.TrimSpace(s.Command[0]) == "" {
 			return errors.New(`missing "command"`)
 		}
 	case agents.KindBrew, agents.KindPip, agents.KindUv:
@@ -111,6 +111,9 @@ func validateStrategy(a agents.Agent, s agents.UpdateStrategy) error {
 		}
 		if strings.TrimSpace(a.Binary) == "" {
 			return errors.New(`node strategies require the agent "binary" for bin-dir matching`)
+		}
+		if len(s.Command) > 0 && strings.TrimSpace(s.Command[0]) == "" {
+			return errors.New(`empty executable in "command"`)
 		}
 	}
 	return nil

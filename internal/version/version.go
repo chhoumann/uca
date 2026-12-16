@@ -11,11 +11,22 @@ import (
 	"strings"
 )
 
-var semverTokenRe = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?\b`)
+var (
+	semverTokenRe = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?\b`)
+	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+)
+
+// StripANSI removes terminal CSI and OSC escape sequences from s.
+func StripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return ansiEscapeRe.ReplaceAllString(s, "")
+}
 
 // ExtractToken returns the first semver-like token in s.
 func ExtractToken(s string) (string, bool) {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(StripANSI(s))
 	if s == "" {
 		return "", false
 	}
@@ -40,8 +51,8 @@ func FormatWithToken(before, newVersion string) string {
 	if !ok {
 		return newVersion
 	}
-	if strings.HasPrefix(token, "v") && !strings.HasPrefix(newVersion, "v") {
-		newVersion = "v" + newVersion
+	if len(token) > 0 && (token[0] == 'v' || token[0] == 'V') && !strings.HasPrefix(strings.ToLower(newVersion), "v") {
+		newVersion = token[:1] + newVersion
 	}
 	return strings.Replace(before, token, newVersion, 1)
 }
@@ -57,8 +68,8 @@ func Same(a, b string) bool {
 	if a == b {
 		return true
 	}
-	at := semverTokenRe.FindAllString(a, -1)
-	bt := semverTokenRe.FindAllString(b, -1)
+	at := semverTokenRe.FindAllString(StripANSI(a), -1)
+	bt := semverTokenRe.FindAllString(StripANSI(b), -1)
 	if len(at) == 0 || len(at) != len(bt) {
 		return false
 	}
@@ -71,18 +82,20 @@ func Same(a, b string) bool {
 }
 
 // ParseOutput parses a `--version` command's combined output into a clean
-// version string, preferring a line that is just a version. When several lines
-// qualify the last one wins: tools that emit noise around the version print
-// banners or log lines first and the version last.
+// version string, preferring a line that is just a version (last wins, since
+// tools print banners first and the version last), then the first line
+// containing a version token (so leading runtime warnings don't shadow a
+// labeled version like "codex-cli 0.178.0"), and finally the first non-empty
+// line.
 func ParseOutput(out string) string {
-	trimmed := strings.TrimSpace(out)
+	trimmed := strings.TrimSpace(StripANSI(out))
 	if trimmed == "" {
 		return "unknown"
 	}
-	lines := strings.Split(trimmed, "\n")
 	first := ""
+	withToken := ""
 	versionOnly := ""
-	for _, line := range lines {
+	for line := range strings.Lines(trimmed) {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -92,10 +105,17 @@ func ParseOutput(out string) string {
 		}
 		if isVersionOnlyLine(line) {
 			versionOnly = line
+		} else if withToken == "" {
+			if _, ok := ExtractToken(line); ok {
+				withToken = line
+			}
 		}
 	}
 	if versionOnly != "" {
 		return versionOnly
+	}
+	if withToken != "" {
+		return withToken
 	}
 	if first != "" {
 		return first
@@ -103,11 +123,7 @@ func ParseOutput(out string) string {
 	return "unknown"
 }
 
-// isVersionOnlyLine reports whether line is nothing but a version. The primary
-// predicate is the same one ParseLatest uses: ExtractToken consumes the whole
-// line, which covers prerelease and build-metadata forms like "1.2.3-rc.1".
-// The dotted-numeric fallback keeps four-plus-component versions such as
-// "1.2.3.4", which the semver token regex would truncate to "1.2.3".
+// isVersionOnlyLine reports whether line is nothing but a version.
 func isVersionOnlyLine(line string) bool {
 	if token, ok := ExtractToken(line); ok && token == line {
 		return true
@@ -115,10 +131,17 @@ func isVersionOnlyLine(line string) bool {
 	return isDottedNumeric(line)
 }
 
+func trimVPrefix(s string) string {
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		return s[1:]
+	}
+	return s
+}
+
 // isDottedNumeric reports whether line is dot-separated decimal components
-// (at least two), optionally prefixed with "v".
+// (at least two), optionally prefixed with "v" or "V".
 func isDottedNumeric(line string) bool {
-	line = strings.TrimPrefix(line, "v")
+	line = trimVPrefix(line)
 	parts := strings.Split(line, ".")
 	if len(parts) < 2 {
 		return false
@@ -142,8 +165,8 @@ func isDottedNumeric(line string) bool {
 // are ignored whether the tool prints them before or after the version. It only
 // falls back to an embedded token when no standalone line exists.
 func ParseLatest(out string) string {
-	lines := strings.Split(out, "\n")
-	for _, line := range lines {
+	cleaned := StripANSI(out)
+	for line := range strings.Lines(cleaned) {
 		s := strings.Trim(strings.TrimSpace(line), "\"'")
 		if s == "" {
 			continue
@@ -152,7 +175,7 @@ func ParseLatest(out string) string {
 			return token
 		}
 	}
-	for _, line := range lines {
+	for line := range strings.Lines(cleaned) {
 		s := strings.Trim(strings.TrimSpace(line), "\"'")
 		if token, ok := ExtractToken(s); ok {
 			return token
@@ -242,11 +265,11 @@ func Compare(a, b string) int {
 	}
 }
 
-// splitVersion strips a leading "v" and build metadata (which semver says must
-// be ignored for precedence), then separates the numeric base from any
+// splitVersion strips a leading "v"/"V" and build metadata (which semver says
+// must be ignored for precedence), then separates the numeric base from any
 // prerelease tail.
 func splitVersion(v string) (base, pre string) {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	v = trimVPrefix(strings.TrimSpace(v))
 	if i := strings.IndexByte(v, '+'); i >= 0 {
 		v = v[:i]
 	}

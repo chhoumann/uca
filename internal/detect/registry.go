@@ -42,8 +42,11 @@ func (c *npmRegistryConfig) load() {
 	if home, err := os.UserHomeDir(); err == nil {
 		parseNpmrcRegistries(filepath.Join(home, ".npmrc"), c.scoped, &c.def)
 	}
-	if v := strings.TrimSpace(os.Getenv("npm_config_registry")); v != "" {
-		c.def = v
+	for _, envVar := range []string{"npm_config_registry", "NPM_CONFIG_REGISTRY"} {
+		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+			c.def = v
+			break
+		}
 	}
 }
 

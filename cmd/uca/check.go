@@ -32,10 +32,11 @@ type checkResult struct {
 	Current string
 	Latest  string
 	Reason  string
+	Explain string
 }
 
 const (
-	checkConcurrency = 8
+	checkConcurrency = 32
 	checkBudget      = 15 * time.Second
 )
 
@@ -73,9 +74,23 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			var eagerCurrent chan string
+			var eagerCancel context.CancelFunc
+			if checkCtx.Err() == nil && canPrefetchVersion(agent, env) {
+				var eagerCtx context.Context
+				eagerCtx, eagerCancel = context.WithCancel(checkCtx)
+				eagerCurrent = make(chan string, 1)
+				go func() {
+					defer eagerCancel()
+					eagerCurrent <- runVersionCmd(eagerCtx, agent.VersionCmd, !agent.DisableVersionCache)
+				}()
+			}
 			resolved := agentspec.Resolve(agent, env)
-			res := checkResult{Agent: agent, Method: resolved.Method}
+			res := checkResult{Agent: agent, Method: resolved.Method, Explain: resolved.Detail}
 			if resolved.Cmd == nil {
+				if eagerCancel != nil {
+					eagerCancel()
+				}
 				res.State = checkMissing
 				res.Reason = resolved.Reason
 				if res.Reason == "" {
@@ -86,7 +101,11 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			}
 			latestCh := make(chan string, 1)
 			go func() { latestCh <- env.LatestVersion(checkCtx, resolved.Method, resolved.Pkg, resolved.Version) }()
-			res.Current = getVersion(checkCtx, agent, env, resolved.Method, resolved.VersionCmd)
+			if eagerCurrent != nil {
+				res.Current = <-eagerCurrent
+			} else {
+				res.Current = getVersion(checkCtx, agent, env, resolved.Method, resolved.Pkg, resolved.VersionCmd)
+			}
 			res.Latest = <-latestCh
 			res.State = compareVersions(res.Current, res.Latest)
 			results[i] = res
@@ -151,6 +170,7 @@ type jsonCheckAgent struct {
 	Current string `json:"current,omitempty"`
 	Latest  string `json:"latest,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	Explain string `json:"explain,omitempty"`
 }
 
 type jsonCheckReport struct {
@@ -173,6 +193,7 @@ func buildCheckReport(results []checkResult, unknown []string) jsonCheckReport {
 			Current: res.Current,
 			Latest:  res.Latest,
 			Reason:  res.Reason,
+			Explain: res.Explain,
 		})
 		report.Summary[string(res.State)]++
 	}

@@ -46,7 +46,9 @@ func TestParseConfigAgentsRejectsUnusableStrategies(t *testing.T) {
 		want string // substring of the expected error
 	}{
 		{"native without command", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"native"}]}]}`, `"command"`},
+		{"native with empty command executable", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"native","command":["  "]}]}]}`, `"command"`},
 		{"npm without package", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"npm"}]}]}`, `"package"`},
+		{"npm with empty custom command executable", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"npm","package":"p","command":[""]}]}]}`, `"command"`},
 		{"node without agent binary", `{"agents":[{"name":"x","strategies":[{"kind":"bun","package":"p"}]}]}`, `"binary"`},
 		{"brew without package", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"brew"}]}]}`, `"package"`},
 		{"pip without package", `{"agents":[{"name":"x","binary":"x","strategies":[{"kind":"pip"}]}]}`, `"package"`},

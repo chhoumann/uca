@@ -46,6 +46,20 @@ func TestApplyEnvDefaults(t *testing.T) {
 	if !opts.Serial {
 		t.Fatalf("UCA_SERIAL should still apply when --serial absent; got %+v", opts)
 	}
+
+	// Explicit -p / --parallel must override UCA_SERIAL=1 without failing validation.
+	for _, flagArg := range []string{"-p", "--parallel"} {
+		opts, err = parseFlags([]string{flagArg})
+		if err != nil {
+			t.Fatalf("parseFlags(%s): %v", flagArg, err)
+		}
+		if opts.Serial || !opts.Parallel {
+			t.Fatalf("%s should override UCA_SERIAL=1; got %+v", flagArg, opts)
+		}
+		if err := validateOptions(opts); err != nil {
+			t.Fatalf("validateOptions(%s with UCA_SERIAL=1) = %v, want nil", flagArg, err)
+		}
+	}
 }
 
 func TestApplyEnvDefaultsIgnoresInvalid(t *testing.T) {
@@ -71,6 +85,7 @@ func TestValidateOptions(t *testing.T) {
 		{name: "ok_concurrency_zero", opts: options{Concurrency: 0}, wantErr: false},
 		{name: "serial_and_parallel", opts: options{Serial: true, Parallel: true}, wantErr: true},
 		{name: "negative_concurrency", opts: options{Concurrency: -1}, wantErr: true},
+		{name: "negative_timeout", opts: options{Timeout: -time.Second}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,6 +145,27 @@ func TestJSONWriteFailure(t *testing.T) {
 			if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(stderr.String(), "JSON") {
 				t.Errorf("%s skip=%q: JSON write failure should exit 1 with a diagnostic, got %v, stderr %q", mode, skip, err, stderr.String())
 			}
+		}
+	}
+}
+
+func TestUnknownOnlySelectionExitsTwo(t *testing.T) {
+	if args := os.Getenv("UCA_TEST_UNKNOWN_ARGS"); args != "" {
+		os.Args = append([]string{"uca"}, strings.Fields(args)...)
+		main()
+		return
+	}
+	for _, args := range []string{
+		"--dry-run --only bogus",
+		"--dry-run --json --only bogus",
+		"--check --only bogus",
+		"--check --json --only bogus",
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownOnlySelectionExitsTwo$")
+		cmd.Env = []string{"UCA_TEST_UNKNOWN_ARGS=" + args, "UCA_NO_VERSION_CACHE=1"}
+		out, _ := cmd.CombinedOutput()
+		if cmd.ProcessState.ExitCode() != 2 {
+			t.Errorf("uca %s: exit code = %d, want 2 (output: %q)", args, cmd.ProcessState.ExitCode(), string(out))
 		}
 	}
 }

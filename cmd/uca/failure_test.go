@@ -41,6 +41,12 @@ func TestShouldRetryNpm(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "directory_not_empty_mixed_case",
+			args:   []string{"npm", "install", "-g", "pkg"},
+			output: "npm error Directory not empty",
+			want:   true,
+		},
+		{
 			name:   "no_match",
 			args:   []string{"npm", "install", "-g", "pkg"},
 			output: "some other error",

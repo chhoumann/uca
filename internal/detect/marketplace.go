@@ -28,7 +28,7 @@ func (e *Env) VSCodeMarketplaceLatest(ctx context.Context, extID string) string 
 	if extID == "" || os.Getenv("UCA_NO_REGISTRY_HTTP") != "" {
 		return ""
 	}
-	return e.lookupFlight("vscode\x00"+extID, func() string { return queryMarketplaceLatest(ctx, extID) })
+	return e.lookupFlight("vscode\x00"+strings.ToLower(extID), func() string { return queryMarketplaceLatest(ctx, extID) })
 }
 
 // PrefetchMarketplaceLatest starts marketplace lookups in the background so the

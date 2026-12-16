@@ -89,7 +89,7 @@ func TestPrintCheck(t *testing.T) {
 
 func TestBuildCheckReport(t *testing.T) {
 	results := []checkResult{
-		{Agent: agents.Agent{Name: "codex"}, Method: "bun", State: checkUpToDate, Current: "1.0.0", Latest: "1.0.0"},
+		{Agent: agents.Agent{Name: "codex"}, Method: "bun", State: checkUpToDate, Current: "1.0.0", Latest: "1.0.0", Explain: "bun global bin has codex"},
 		{Agent: agents.Agent{Name: "copilot"}, Method: "brew", State: checkOutdated, Current: "1.0.0", Latest: "1.1.0"},
 		{Agent: agents.Agent{Name: "claude"}, Method: "native", State: checkUnknown, Current: "2.0.0"},
 		{Agent: agents.Agent{Name: "gemini"}, State: checkMissing, Reason: "missing"},
@@ -101,6 +101,9 @@ func TestBuildCheckReport(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rep.UnknownNames, []string{"bogus"}) {
 		t.Fatalf("unknownNames = %#v", rep.UnknownNames)
+	}
+	if rep.Agents[0].Explain != "bun global bin has codex" {
+		t.Fatalf("check report explain = %q, want bun global bin has codex", rep.Agents[0].Explain)
 	}
 	if !hasOutdated(results) {
 		t.Fatal("hasOutdated = false, want true")

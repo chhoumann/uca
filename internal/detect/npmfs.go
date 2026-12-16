@@ -32,19 +32,41 @@ func npmPrefixFast() string {
 	if prefix, found := npmrcPrefix(filepath.Join(home, ".npmrc")); found {
 		return prefix
 	}
-	// Default prefix: where node is installed. Use the unresolved PATH entry
-	// (a homebrew node symlinks into the Cellar, but the prefix is the link's
-	// home) and require the global package dir to exist so shim managers whose
-	// layout differs (e.g. volta) fall back to the npm CLI.
+	// Default prefix: where node is installed. When node is a symlink into a
+	// different prefix (e.g. ~/.local/bin/node -> ~/.local/share/node-v24/bin/node
+	// vs Homebrew's /opt/homebrew/bin/node -> ../Cellar/node/.../bin/node), check
+	// where npm itself lives so an unrelated ~/.local/lib/node_modules doesn't
+	// mask npm's real prefix.
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
 		return ""
 	}
 	prefix := filepath.Dir(filepath.Dir(nodePath))
-	if info, err := os.Stat(globalNodeModulesDir(prefix)); err == nil && info.IsDir() {
+	if resolved := resolveSymlinkPath(nodePath); resolved != "" {
+		resolvedPrefix := filepath.Dir(filepath.Dir(resolved))
+		if resolvedPrefix != prefix {
+			if dirExists(filepath.Join(globalNodeModulesDir(prefix), "npm")) {
+				return prefix
+			}
+			npmDir := filepath.Join(globalNodeModulesDir(resolvedPrefix), "npm")
+			if dirExists(npmDir) {
+				if p, found := npmrcPrefix(filepath.Join(npmDir, "npmrc")); found {
+					return p
+				}
+				return resolvedPrefix
+			}
+			return ""
+		}
+	}
+	if dirExists(globalNodeModulesDir(prefix)) {
 		return prefix
 	}
 	return ""
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // eachNpmrcEntry visits every key=value pair in an npmrc file (keys and values
@@ -69,21 +91,31 @@ func eachNpmrcEntry(path string, visit func(key, value string)) {
 	}
 }
 
-// npmrcPrefix reads the `prefix=` key from an npmrc file. found=false means the
-// key is absent (try the next source); found=true with an empty prefix means
-// the key is set but needs npm's own env-var interpolation (ask the npm CLI).
+// npmrcPrefix reads the `prefix=` key from an npmrc file (last one wins, as npm
+// does). found=false means the key is absent (try the next source); found=true
+// with an empty prefix means the key is set but needs npm's own env-var
+// interpolation (ask the npm CLI).
 func npmrcPrefix(path string) (prefix string, found bool) {
 	eachNpmrcEntry(path, func(key, value string) {
-		if found || key != "prefix" {
+		if key != "prefix" {
 			return
 		}
 		found = true
+		value = unquoteNpmrcValue(value)
 		if value == "" || strings.Contains(value, "${") {
-			return // set, but needs npm's own expansion
+			prefix = "" // set, but needs npm's own expansion
+			return
 		}
 		prefix = expandHome(value)
 	})
 	return prefix, found
+}
+
+func unquoteNpmrcValue(v string) string {
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 func expandHome(path string) string {

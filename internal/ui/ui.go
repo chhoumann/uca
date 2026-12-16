@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/version"
 	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
@@ -239,6 +240,9 @@ func (r *Renderer) renderBoot(start time.Time, detected, total int) string {
 }
 
 func spinnerGlyph(elapsed time.Duration, unicode bool) string {
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	frames := []string{"-", "\\", "|", "/"}
 	if unicode {
 		frames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -359,14 +363,52 @@ func fmtElapsed(d time.Duration) string {
 	return fmt.Sprintf("%dh%02dm", hours, mins)
 }
 
+// effectiveWidth returns the live terminal width when attached to a TTY,
+// falling back to r.Width so resizing a terminal mid-run avoids line wraps.
+func (r *Renderer) effectiveWidth() int {
+	if r.Out != nil {
+		if width, _, err := term.GetSize(int(r.Out.Fd())); err == nil && width > 0 {
+			return width
+		}
+	}
+	return r.Width
+}
+
+// sanitizeSingleLine strips ANSI escapes and replaces control characters
+// (including tabs, CR, LF) with spaces so noisy agent output cannot wrap
+// lines or corrupt cursor-up redraw math.
+func sanitizeSingleLine(s string) string {
+	s = version.StripANSI(s)
+	needsClean := false
+	for _, ch := range s {
+		if ch < 0x20 || ch == 0x7f {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, ch := range s {
+		if ch < 0x20 || ch == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
 // fitLine truncates the line to the renderer's width (ending in an ellipsis)
 // or pads it with spaces to exactly that width.
 func (r *Renderer) fitLine(line string) string {
-	width := r.Width
+	line = sanitizeSingleLine(strings.TrimRight(line, "\r\n"))
+	width := r.effectiveWidth()
 	if width <= 0 {
 		return line
 	}
-	line = strings.TrimRight(line, "\n")
 	tail := runewidth.Truncate(r.ellipsis(), width, "")
 	return runewidth.FillRight(runewidth.Truncate(line, width, tail), width)
 }
