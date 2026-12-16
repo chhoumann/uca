@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/chhoumann/uca/internal/version"
 )
@@ -62,16 +63,17 @@ func readCodeExtensions(dir string) map[string]string {
 
 	exts := map[string]string{}
 	for _, e := range entries {
-		if e.Identifier.ID == "" || e.Version == "" {
+		id := strings.ToLower(strings.TrimSpace(e.Identifier.ID))
+		if id == "" || e.Version == "" {
 			continue
 		}
 		if e.RelativeLocation != "" && obsolete[e.RelativeLocation] {
 			continue
 		}
-		if prev, ok := exts[e.Identifier.ID]; ok && version.Compare(prev, e.Version) >= 0 {
+		if prev, ok := exts[id]; ok && version.Compare(prev, e.Version) >= 0 {
 			continue
 		}
-		exts[e.Identifier.ID] = e.Version
+		exts[id] = e.Version
 	}
 	return exts
 }

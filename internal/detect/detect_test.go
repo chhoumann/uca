@@ -32,6 +32,9 @@ func fakeEnv(t *testing.T, scripts map[string]string) *Env {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("npm_config_prefix", "")
 	t.Setenv("NPM_CONFIG_PREFIX", "")
+	t.Setenv("BUN_INSTALL", "")
+	t.Setenv("BUN_INSTALL_BIN", "")
+	t.Setenv("BUN_INSTALL_GLOBAL_DIR", "")
 	t.Setenv("HOMEBREW_CELLAR", "")
 	t.Setenv("HOMEBREW_REPOSITORY", "")
 	return New(context.Background())
@@ -187,5 +190,47 @@ func TestDetectionAfterLongLine(t *testing.T) {
 		if !found {
 			t.Errorf("%s stopped detecting packages after a long line", manager)
 		}
+	}
+}
+
+func TestVscodeCaseInsensitiveAndRefresh(t *testing.T) {
+	verFile := filepath.Join(t.TempDir(), "ver")
+	if err := os.WriteFile(verFile, []byte("1.0.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := fakeEnv(t, map[string]string{
+		"code": "#!/bin/sh\nread v < '" + verFile + "'\necho \"rooveterinaryinc.roo-cline@$v\"\n",
+	})
+	if !env.VscodeHas("RooVeterinaryInc.roo-cline") {
+		t.Fatal("VscodeHas did not match mixed-case extension ID against lowercase output")
+	}
+	if got := env.VscodeVersion("RooVeterinaryInc.roo-cline"); got != "1.0.0" {
+		t.Fatalf("VscodeVersion before = %q, want 1.0.0", got)
+	}
+	if err := os.WriteFile(verFile, []byte("2.0.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.RefreshCodeExtensions()
+	if got := env.VscodeVersion("RooVeterinaryInc.roo-cline"); got != "2.0.0" {
+		t.Fatalf("VscodeVersion after refresh = %q, want 2.0.0", got)
+	}
+}
+
+func TestUvHasNormalizesNamesAndIgnoresBinLines(t *testing.T) {
+	env := fakeEnv(t, map[string]string{
+		"uv": "#!/bin/sh\necho 'Aider_Chat v0.82.0'\necho '- aider'\n",
+	})
+	if !env.UvHas("aider-chat") {
+		t.Fatal("UvHas(aider-chat) = false, want true (PEP 503 normalization)")
+	}
+	if env.UvHas("-") {
+		t.Fatal("UvHas(-) = true, bullet lines should be ignored")
+	}
+}
+
+func TestLastNonEmptyLineSkipsBanners(t *testing.T) {
+	out := "warning: something\r\n/home/user/.yarn/bin\n\n"
+	if got := lastNonEmptyLine(out); got != "/home/user/.yarn/bin" {
+		t.Fatalf("lastNonEmptyLine = %q, want /home/user/.yarn/bin", got)
 	}
 }
