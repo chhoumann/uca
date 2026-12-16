@@ -23,7 +23,7 @@ import (
 
 const (
 	dryRunPreviewBudget = 12 * time.Second
-	resolveConcurrency  = 16
+	resolveConcurrency  = 32
 )
 
 const versionCmdTimeout = 10 * time.Second
@@ -174,7 +174,29 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 		resolveWG.Go(func() {
 			resolveSem <- struct{}{}
 			defer func() { <-resolveSem }()
+			versionCtx := ctx
+			if opts.DryRun {
+				versionCtx = previewCtx
+			}
+			// Launch the pre-update version lookup concurrently with detection
+			// whenever the agent's VersionCmd is unambiguous, so slow CLI
+			// startups overlap slow package-manager probes instead of serializing
+			// after them.
+			var eagerBefore chan string
+			var eagerCancel context.CancelFunc
+			if ctx.Err() == nil && canPrefetchVersion(agent, env) {
+				var eagerCtx context.Context
+				eagerCtx, eagerCancel = context.WithCancel(versionCtx)
+				eagerBefore = make(chan string, 1)
+				go func() {
+					defer eagerCancel()
+					eagerBefore <- runVersionCmd(eagerCtx, agent.VersionCmd, !agent.DisableVersionCache)
+				}()
+			}
 			resolved := agentspec.Resolve(agent, env)
+			if resolved.Cmd == nil && eagerCancel != nil {
+				eagerCancel()
+			}
 			work := agentWork{
 				agent:           agent,
 				index:           i,
@@ -191,26 +213,29 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 				work.nodePackageVersion = resolved.Version
 			}
 			if work.updateCmdSingle != nil {
-				// Start the pre-update version lookup now (one channel write);
-				// runTask / dryRunResults collect it after the resolve barrier.
-				versionCtx := ctx
-				if opts.DryRun {
-					versionCtx = previewCtx
+				// Use the eagerly launched version lookup if we started one;
+				// otherwise launch it now.
+				if eagerBefore != nil {
+					work.beforeVersion = eagerBefore
+				} else {
+					before := make(chan string, 1)
+					work.beforeVersion = before
+					go func(work agentWork) {
+						before <- getVersion(versionCtx, work.agent, env, work.method, work.pkg, work.versionCmd)
+					}(work)
 				}
-				before := make(chan string, 1)
-				work.beforeVersion = before
-				go func(work agentWork) {
-					before <- getVersion(versionCtx, work.agent, env, work.method, work.versionCmd)
-				}(work)
 				if opts.DryRun {
 					latest := make(chan string, 1)
 					work.previewLatest = latest
 					go func(work agentWork) {
-						if agents.IsNodeKind(work.method) {
+						switch {
+						case agents.IsNodeKind(work.method):
 							latest <- env.NodeLatestVersion(previewCtx, work.method, work.nodePackageName, work.nodePackageVersion)
-							return
+						case work.method == agents.KindVSCode:
+							latest <- env.VSCodeMarketplaceLatest(previewCtx, work.pkg)
+						default:
+							latest <- ""
 						}
-						latest <- ""
 					}(work)
 				}
 				if earlyDispatch && !agents.IsNodeKind(work.method) {
@@ -391,7 +416,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 		if work.beforeVersion != nil {
 			prepared[i].Before = <-work.beforeVersion
 		} else {
-			prepared[i].Before = getVersion(ctx, work.agent, env, work.method, work.versionCmd)
+			prepared[i].Before = getVersion(ctx, work.agent, env, work.method, work.pkg, work.versionCmd)
 		}
 	}
 	if events != nil && agents.IsNodeKind(kind) {
@@ -464,7 +489,7 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 				res.Log += "\n"
 			}
 			res.Log += strings.TrimSpace(indOut)
-			res.After = getVersion(ctx, work.agent, env, work.method, work.versionCmd)
+			res.After = getVersion(ctx, work.agent, env, work.method, work.pkg, work.versionCmd)
 
 			if indExitCode != 0 {
 				setFailureResult(&res, indExitCode, work.updateCmdSingle, indClassifyOut, opts.Timeout)
@@ -482,11 +507,14 @@ func runTask(ctx context.Context, task updateTask, env *detect.Env, opts options
 	}
 
 	// Batch success or non-batch failure path.
+	if kind == agents.KindVSCode && exitCode == 0 {
+		env.RefreshCodeExtensions()
+	}
 	afters := make([]string, len(task.agents))
 	var afterWG sync.WaitGroup
 	for i, work := range task.agents {
 		afterWG.Go(func() {
-			afters[i] = getVersion(ctx, work.agent, env, work.method, work.versionCmd)
+			afters[i] = getVersion(ctx, work.agent, env, work.method, work.pkg, work.versionCmd)
 		})
 	}
 	afterWG.Wait()
@@ -633,10 +661,34 @@ func toUIEvent(ev updateEvent) ui.Event {
 	}
 }
 
-func getVersion(ctx context.Context, agent agents.Agent, env *detect.Env, method string, versionCmd []string) string {
-	if method == agents.KindVSCode && agent.ExtensionID != "" {
-		if version := env.VscodeVersion(agent.ExtensionID); version != "" {
-			return version
+// canPrefetchVersion reports whether agent.VersionCmd is guaranteed to be the
+// version command whenever the agent resolves to an update, so it can safely
+// start concurrently with package-manager detection.
+func canPrefetchVersion(agent agents.Agent, env *detect.Env) bool {
+	if agent.Binary == "" || len(agent.VersionCmd) == 0 || agent.ExtensionID != "" {
+		return false
+	}
+	if !env.HasBinary(agent.Binary) {
+		return false
+	}
+	for _, s := range agent.Strategies {
+		if s.Binary != "" || len(s.VersionCmd) > 0 || s.Kind == agents.KindVSCode {
+			return false
+		}
+	}
+	return true
+}
+
+func getVersion(ctx context.Context, agent agents.Agent, env *detect.Env, method, pkg string, versionCmd []string) string {
+	if method == agents.KindVSCode {
+		extID := pkg
+		if extID == "" {
+			extID = agent.ExtensionID
+		}
+		if extID != "" {
+			if version := env.VscodeVersion(extID); version != "" {
+				return version
+			}
 		}
 	}
 	if len(versionCmd) > 0 {

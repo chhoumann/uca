@@ -400,3 +400,44 @@ func TestShouldShowUIRejectsNullDevice(t *testing.T) {
 		t.Fatal("enabled terminal dashboard on null device")
 	}
 }
+
+func TestRunAllVSCodeUpdateRefreshesAfterVersion(t *testing.T) {
+	verFile := filepath.Join(t.TempDir(), "ver")
+	if err := os.WriteFile(verFile, []byte("1.0.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, env := fakePathEnv(t, map[string]string{
+		"code": "#!/bin/sh\ncase \"$1\" in\n" +
+			"  --list-extensions) read v < '" + verFile + "'; echo \"rooveterinaryinc.roo-cline@$v\" ;;\n" +
+			"  --install-extension) echo 2.0.0 > '" + verFile + "' ;;\n" +
+			"esac\n",
+	})
+	results := runAllWithEvents(context.Background(), []agents.Agent{defaultAgent(t, "roocode")}, env, options{Force: true}, nil)
+	if len(results) != 1 {
+		t.Fatalf("len(results) = %d, want 1", len(results))
+	}
+	res := results[0]
+	if res.Status != agents.StatusUpdated || res.Before != "1.0.0" || res.After != "2.0.0" {
+		t.Fatalf("roocode update = status:%q before:%q after:%q, want updated 1.0.0->2.0.0", res.Status, res.Before, res.After)
+	}
+}
+
+func TestCanPrefetchVersion(t *testing.T) {
+	_, env := fakePathEnv(t, map[string]string{
+		"opencode":     "#!/bin/sh\necho 1.0.0\n",
+		"cursor-agent": "#!/bin/sh\necho 1.0.0\n",
+		"cline":        "#!/bin/sh\necho 1.0.0\n",
+	})
+	if !canPrefetchVersion(defaultAgent(t, "opencode"), env) {
+		t.Fatal("opencode (installed binary, unambiguous versionCmd) should allow eager prefetch")
+	}
+	if canPrefetchVersion(defaultAgent(t, "claude"), env) {
+		t.Fatal("missing binary should not prefetch")
+	}
+	if canPrefetchVersion(defaultAgent(t, "cursor"), env) {
+		t.Fatal("cursor (strategy overrides binary/versionCmd) should not prefetch")
+	}
+	if canPrefetchVersion(defaultAgent(t, "cline"), env) {
+		t.Fatal("cline (has ExtensionID) should not prefetch")
+	}
+}

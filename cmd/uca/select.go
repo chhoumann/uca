@@ -153,7 +153,6 @@ func nodePackages(selected []agents.Agent) []detect.PackageQuery {
 				seen[key] = true
 				pkgs = append(pkgs, detect.PackageQuery{Package: pkg, Spec: spec})
 			}
-			break
 		}
 	}
 	return pkgs
@@ -165,8 +164,10 @@ func extensionIDs(selected []agents.Agent) []string {
 	ids := []string{}
 	seen := map[string]bool{}
 	add := func(id string) {
-		if id != "" && !seen[id] {
-			seen[id] = true
+		id = strings.TrimSpace(id)
+		key := strings.ToLower(id)
+		if key != "" && !seen[key] {
+			seen[key] = true
 			ids = append(ids, id)
 		}
 	}

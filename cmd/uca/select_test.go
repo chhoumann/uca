@@ -185,3 +185,25 @@ func TestNodePackagesIncludesVersionSpec(t *testing.T) {
 		t.Fatalf("nodePackages = %#v, want %#v", got, want)
 	}
 }
+
+func TestNodePackagesIncludesSecondaryPackages(t *testing.T) {
+	selected := []agents.Agent{defaultAgent(t, "opencode"), defaultAgent(t, "opencode2")}
+	want := []detect.PackageQuery{
+		{Package: "opencode-ai"},
+		{Package: "@opencode/cli"},
+		{Package: "@opencode-ai/cli", Spec: "beta"},
+	}
+	if got := nodePackages(selected); !reflect.DeepEqual(got, want) {
+		t.Fatalf("nodePackages(opencode, opencode2) = %#v, want %#v", got, want)
+	}
+}
+
+func TestExtensionIDsDeduplicatesCaseInsensitively(t *testing.T) {
+	selected := []agents.Agent{
+		{ExtensionID: "RooVeterinaryInc.roo-cline", Strategies: []agents.UpdateStrategy{{Kind: agents.KindVSCode, ExtensionID: "rooveterinaryinc.roo-cline"}}},
+	}
+	got := extensionIDs(selected)
+	if len(got) != 1 || got[0] != "RooVeterinaryInc.roo-cline" {
+		t.Fatalf("extensionIDs = %#v, want single RooVeterinaryInc.roo-cline", got)
+	}
+}
