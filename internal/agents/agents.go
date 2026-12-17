@@ -5,7 +5,7 @@ package agents
 // other fields configure it. Like Agent, it is part of the user-facing JSON
 // config schema (see cmd/uca loadConfigAgents).
 type UpdateStrategy struct {
-	Kind         string   `json:"kind"`
+	Kind         Kind     `json:"kind"`
 	Command      []string `json:"command,omitempty"`
 	Package      string   `json:"package,omitempty"`
 	ExtensionID  string   `json:"extensionId,omitempty"`
@@ -24,20 +24,21 @@ type Agent struct {
 	Binary              string           `json:"binary,omitempty"`
 	VersionCmd          []string         `json:"versionCmd,omitempty"`
 	DisableVersionCache bool             `json:"disableVersionCache,omitempty"`
-	ExtensionID         string           `json:"extensionId,omitempty"`
 	Aliases             []string         `json:"aliases,omitempty"`
 	Strategies          []UpdateStrategy `json:"strategies,omitempty"`
 }
 
-// Update result status vocabulary, shared by the resolver, the renderer, and the
-// orchestrator so all sites compare against one source of truth.
+// Status identifies an update lifecycle state or result.
+type Status string
+
 const (
-	StatusPending   = "pending"
-	StatusUpdating  = "updating"
-	StatusUpdated   = "updated"
-	StatusUnchanged = "unchanged"
-	StatusSkipped   = "skipped"
-	StatusFailed    = "failed"
+	StatusDryRun    Status = "dry-run"
+	StatusPending   Status = "pending"
+	StatusUpdating  Status = "updating"
+	StatusUpdated   Status = "updated"
+	StatusUnchanged Status = "unchanged"
+	StatusSkipped   Status = "skipped"
+	StatusFailed    Status = "failed"
 )
 
 // Skip/failure reason vocabulary surfaced to the user.
@@ -47,7 +48,6 @@ const (
 	ReasonManualInstall = "manual install"
 	ReasonQuota         = "quota"
 	ReasonNpmNotEmpty   = "npm ENOTEMPTY"
-	ReasonDryRun        = "dry-run"
 )
 
 // Update lifecycle phases emitted to the live UI.
@@ -57,39 +57,20 @@ const (
 	PhaseFinish = "finish"
 )
 
+// Kind identifies an update strategy in built-in agents and user configs.
+type Kind string
+
 const (
-	KindNative = "native"
-	KindBun    = "bun"
-	KindBrew   = "brew"
-	KindNpm    = "npm"
-	KindPnpm   = "pnpm"
-	KindYarn   = "yarn"
-	KindPip    = "pip"
-	KindUv     = "uv"
-	KindVSCode = "vscode"
+	KindNative Kind = "native"
+	KindBun    Kind = "bun"
+	KindBrew   Kind = "brew"
+	KindNpm    Kind = "npm"
+	KindPnpm   Kind = "pnpm"
+	KindYarn   Kind = "yarn"
+	KindPip    Kind = "pip"
+	KindUv     Kind = "uv"
+	KindVSCode Kind = "vscode"
 )
-
-// ValidKind reports whether kind is a recognized update-strategy kind. Used to
-// validate user-supplied config so a typo'd kind fails loudly instead of being
-// silently dropped by the resolver.
-func ValidKind(kind string) bool {
-	switch kind {
-	case KindNative, KindBun, KindBrew, KindNpm, KindPnpm, KindYarn, KindPip, KindUv, KindVSCode:
-		return true
-	default:
-		return false
-	}
-}
-
-// IsNodeKind reports whether kind is a node package manager (npm/pnpm/yarn/bun).
-func IsNodeKind(kind string) bool {
-	switch kind {
-	case KindNpm, KindPnpm, KindYarn, KindBun:
-		return true
-	default:
-		return false
-	}
-}
 
 func nodePackageStrategies(pkg string) []UpdateStrategy {
 	return []UpdateStrategy{
@@ -176,15 +157,13 @@ func Default() []Agent {
 			Strategies: append([]UpdateStrategy{{Kind: KindBrew, Package: "copilot-cli"}}, nodePackageStrategies("@github/copilot")...),
 		},
 		{
-			Name:        "cline",
-			Binary:      "cline",
-			VersionCmd:  []string{"cline", "--version"},
-			ExtensionID: "saoudrizwan.claude-dev",
-			Strategies:  append(nodePackageStrategies("cline"), UpdateStrategy{Kind: KindVSCode, ExtensionID: "saoudrizwan.claude-dev"}),
+			Name:       "cline",
+			Binary:     "cline",
+			VersionCmd: []string{"cline", "--version"},
+			Strategies: append(nodePackageStrategies("cline"), UpdateStrategy{Kind: KindVSCode, ExtensionID: "saoudrizwan.claude-dev"}),
 		},
 		{
-			Name:        "roocode",
-			ExtensionID: "RooVeterinaryInc.roo-cline",
+			Name: "roocode",
 			Strategies: []UpdateStrategy{
 				{Kind: KindVSCode, ExtensionID: "RooVeterinaryInc.roo-cline"},
 			},

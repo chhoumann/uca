@@ -12,17 +12,6 @@ import (
 	"github.com/chhoumann/uca/internal/agents"
 )
 
-// ShouldLockKind reports whether updates of this kind mutate shared global state
-// and must be serialized per manager.
-func ShouldLockKind(kind string) bool {
-	switch kind {
-	case agents.KindNpm, agents.KindPnpm, agents.KindYarn, agents.KindBun, agents.KindBrew, agents.KindPip, agents.KindUv, agents.KindVSCode:
-		return true
-	default:
-		return false
-	}
-}
-
 // versionSpec returns the version selector for a package spec: a tag or exact
 // version when set, otherwise "latest" (forced to avoid getting stuck on old
 // minor/prerelease versions, common for 0.x CLIs).
@@ -33,22 +22,12 @@ func versionSpec(v string) string {
 	return "latest"
 }
 
-// nodeInstallArgv maps each node package manager to its global-install argv
-// prefix, shared by nodeUpdateCommand and NodeBatchUpdateCommand. npm uses
-// install because `npm update -g` does not accept `pkg@version` specs.
-var nodeInstallArgv = map[string][]string{
-	agents.KindNpm:  {"npm", "install", "-g"},
-	agents.KindPnpm: {"pnpm", "add", "-g"},
-	agents.KindYarn: {"yarn", "global", "add"},
-	agents.KindBun:  {"bun", "add", "-g"},
-}
-
 func nodeUpdateCommand(strat agents.UpdateStrategy) []string {
 	if len(strat.Command) > 0 {
 		return strat.Command
 	}
-	prefix, ok := nodeInstallArgv[strat.Kind]
-	if !ok {
+	prefix := kinds[strat.Kind].nodePrefix
+	if prefix == nil {
 		return nil
 	}
 	cmd := make([]string, 0, len(prefix)+1)
@@ -58,9 +37,9 @@ func nodeUpdateCommand(strat agents.UpdateStrategy) []string {
 
 // NodeBatchUpdateCommand builds one install command that updates several @latest
 // packages at once under a single manager.
-func NodeBatchUpdateCommand(kind string, pkgs []string) []string {
-	prefix, ok := nodeInstallArgv[kind]
-	if !ok {
+func NodeBatchUpdateCommand(kind agents.Kind, pkgs []string) []string {
+	prefix := kinds[kind].nodePrefix
+	if prefix == nil {
 		return nil
 	}
 	args := make([]string, 0, len(prefix)+len(pkgs))
@@ -78,11 +57,11 @@ func NodeBatchUpdateCommand(kind string, pkgs []string) []string {
 // satisfies it structurally, so cmd passes the concrete type without an adapter.
 type Env interface {
 	HasBinary(name string) bool
-	HasNodeManager(kind string) bool
-	NodeManagerForBinary(name string) string
+	HasNodeManager(kind agents.Kind) bool
+	NodeManagerForBinary(name string) agents.Kind
 	NodePackageForBinary(name string) string
-	NodeBinHasBinary(kind, name string) bool
-	NodeManagerForPackage(pkg string) string
+	NodeBinHasBinary(kind agents.Kind, name string) bool
+	NodeManagerForPackage(pkg string) agents.Kind
 	HasBrew() bool
 	BrewHas(formula string) bool
 	HasPython() bool
@@ -99,7 +78,8 @@ type Env interface {
 type Resolved struct {
 	Cmd        []string
 	Reason     string
-	Method     string
+	Method     agents.Kind
+	Batchable  bool
 	Detail     string
 	VersionCmd []string
 	// Pkg is the package/formula identifier the update targets, used by --check to
@@ -124,124 +104,98 @@ func nativeVersionCmd(agent agents.Agent, strat agents.UpdateStrategy) []string 
 	return agent.VersionCmd
 }
 
-// Resolve decides how to update an agent given the detected environment, walking
-// its strategies in order and returning the first applicable update command (or
-// a reason it was skipped).
+type resolver struct {
+	agent              agents.Agent
+	env                Env
+	codeMissing        bool
+	nativeIdentityMiss string
+	managersResolved   bool
+	nodeManager        agents.Kind
+	packageOwner       string
+}
+
+// Resolve tries strategies in order. Only unpinned, generated node commands
+// can be replaced by a single @latest install.
 func Resolve(agent agents.Agent, env Env) Resolved {
-	codeMissing := false
-	nativeIdentityMiss := ""
-	// The node-manager match is computed lazily on the first node strategy, so
-	// agents that resolve natively (or have no node strategies at all) never
-	// trigger the node bin-dir / package-list probes.
-	nodeManager := ""
-	packageOwner := ""
-	managersResolved := false
-	resolveManagers := func() {
-		if managersResolved {
-			return
+	r := resolver{agent: agent, env: env}
+	for _, s := range agent.Strategies {
+		spec, ok := kinds[s.Kind]
+		if !ok {
+			continue
 		}
-		managersResolved = true
-		if agent.Binary != "" {
-			nodeManager = env.NodeManagerForBinary(agent.Binary)
-			packageOwner = env.NodePackageForBinary(agent.Binary)
+		res := spec.resolve(&r, s)
+		if res.Cmd == nil && res.Pkg == "" {
+			continue
 		}
+		res.Method = s.Kind
+		if spec.nodePrefix != nil {
+			res.Cmd = nodeUpdateCommand(s)
+			res.Batchable = len(s.Command) == 0 && strings.TrimSpace(s.Version) == ""
+		}
+		return res
 	}
-
-	for _, strat := range agent.Strategies {
-		switch strat.Kind {
-		case agents.KindNative:
-			binary := nativeBinary(agent, strat)
-			if binary != "" && !env.HasBinary(binary) {
-				continue
-			}
-			if !env.HelpMatches(binary, strat.HelpContains) {
-				nativeIdentityMiss = fmt.Sprintf("binary %s found but help text did not identify %s", binary, strat.HelpContains)
-				continue
-			}
-			return Resolved{
-				Cmd:        strat.Command,
-				Method:     strat.Kind,
-				Detail:     fmt.Sprintf("binary %s found; using built-in update", binary),
-				VersionCmd: nativeVersionCmd(agent, strat),
-			}
-		case agents.KindBun, agents.KindNpm, agents.KindPnpm, agents.KindYarn:
-			if !env.HasNodeManager(strat.Kind) {
-				continue
-			}
-			if agent.Binary == "" || strat.Package == "" {
-				continue
-			}
-			resolveManagers()
-			if packageOwner != "" && packageOwner != strat.Package {
-				continue
-			}
-			packageManager := ""
-			if nodeManager == "" {
-				packageManager = env.NodeManagerForPackage(strat.Package)
-			}
-			switch {
-			case nodeManager != "":
-				if nodeManager != strat.Kind {
-					continue
-				}
-			case packageManager != "":
-				if packageManager != strat.Kind {
-					continue
-				}
-				detail := fmt.Sprintf("%s global package %s installed; matched by package list; updating via %s", strat.Kind, strat.Package, strat.Kind)
-				return Resolved{Cmd: nodeUpdateCommand(strat), Method: strat.Kind, Detail: detail, Pkg: strat.Package, Version: strat.Version}
-			default:
-				if !env.NodeBinHasBinary(strat.Kind, agent.Binary) {
-					continue
-				}
-			}
-			detail := fmt.Sprintf("%s global bin has %s; updating package %s via %s", strat.Kind, agent.Binary, strat.Package, strat.Kind)
-			return Resolved{Cmd: nodeUpdateCommand(strat), Method: strat.Kind, Detail: detail, Pkg: strat.Package, Version: strat.Version}
-		case agents.KindBrew:
-			if !env.HasBrew() {
-				continue
-			}
-			if env.BrewHas(strat.Package) {
-				detail := fmt.Sprintf("brew formula %s installed", strat.Package)
-				return Resolved{Cmd: []string{"brew", "upgrade", strat.Package}, Method: strat.Kind, Detail: detail, Pkg: strat.Package}
-			}
-		case agents.KindPip:
-			if !env.HasPython() {
-				continue
-			}
-			if env.PipHas(strat.Package) {
-				detail := fmt.Sprintf("pip package %s installed", strat.Package)
-				return Resolved{Cmd: []string{"python3", "-m", "pip", "install", "-U", "--upgrade-strategy", "only-if-needed", strat.Package}, Method: strat.Kind, Detail: detail, Pkg: strat.Package}
-			}
-		case agents.KindUv:
-			if !env.HasUv() {
-				continue
-			}
-			if env.UvHas(strat.Package) {
-				detail := fmt.Sprintf("uv tool %s installed", strat.Package)
-				return Resolved{Cmd: []string{"uv", "tool", "install", "--force", "--python", "python3.12", "--with", "pip", strat.Package + "@" + versionSpec(strat.Version)}, Method: strat.Kind, Detail: detail, Pkg: strat.Package}
-			}
-		case agents.KindVSCode:
-			if env.CodeCmd() == "" {
-				codeMissing = true
-				continue
-			}
-			if env.VscodeHas(strat.ExtensionID) {
-				detail := fmt.Sprintf("VS Code extension %s installed (via %s)", strat.ExtensionID, env.CodeCmd())
-				// Pkg carries the extension ID: the marketplace lookup key.
-				return Resolved{Cmd: []string{env.CodeCmd(), "--install-extension", strat.ExtensionID, "--force"}, Method: strat.Kind, Detail: detail, Pkg: strat.ExtensionID}
-			}
-		}
-	}
-
-	if codeMissing {
+	if r.codeMissing {
 		return Resolved{Reason: agents.ReasonMissingCode, Detail: "VS Code CLI not found (code/codium/code-insiders)"}
 	}
 	if agent.Binary != "" && env.HasBinary(agent.Binary) {
 		return Resolved{Reason: agents.ReasonManualInstall, Detail: "binary found but no supported install method detected"}
 	}
-	if nativeIdentityMiss != "" {
-		return Resolved{Reason: agents.ReasonMissing, Detail: nativeIdentityMiss + "; no supported binary or install method detected"}
+	if r.nativeIdentityMiss != "" {
+		return Resolved{Reason: agents.ReasonMissing, Detail: r.nativeIdentityMiss + "; no supported binary or install method detected"}
 	}
 	return Resolved{Reason: agents.ReasonMissing, Detail: "no supported binary or install method detected"}
+}
+
+func (r *resolver) native(s agents.UpdateStrategy) Resolved {
+	binary := nativeBinary(r.agent, s)
+	if binary != "" && !r.env.HasBinary(binary) {
+		return Resolved{}
+	}
+	if !r.env.HelpMatches(binary, s.HelpContains) {
+		r.nativeIdentityMiss = fmt.Sprintf("binary %s found but help text did not identify %s", binary, s.HelpContains)
+		return Resolved{}
+	}
+	return Resolved{Cmd: s.Command, Detail: fmt.Sprintf("binary %s found; using built-in update", binary), VersionCmd: nativeVersionCmd(r.agent, s)}
+}
+
+func (r *resolver) vscode(s agents.UpdateStrategy) Resolved {
+	code := r.env.CodeCmd()
+	if code == "" {
+		r.codeMissing = true
+		return Resolved{}
+	}
+	if !r.env.VscodeHas(s.ExtensionID) {
+		return Resolved{}
+	}
+	return Resolved{Cmd: []string{code, "--install-extension", s.ExtensionID, "--force"}, Detail: fmt.Sprintf("VS Code extension %s installed (via %s)", s.ExtensionID, code), Pkg: s.ExtensionID}
+}
+
+func (r *resolver) node(s agents.UpdateStrategy) Resolved {
+	binary := r.agent.Binary
+	if binary == "" || s.Package == "" || !r.env.HasNodeManager(s.Kind) {
+		return Resolved{}
+	}
+	// Avoid probing managers at all when an earlier native strategy wins.
+	if !r.managersResolved {
+		r.managersResolved = true
+		r.nodeManager = r.env.NodeManagerForBinary(binary)
+		r.packageOwner = r.env.NodePackageForBinary(binary)
+	}
+	if r.packageOwner != "" && r.packageOwner != s.Package {
+		return Resolved{}
+	}
+	detail := fmt.Sprintf("%s global bin has %s; updating package %s via %s", s.Kind, binary, s.Package, s.Kind)
+	if r.nodeManager != "" {
+		if r.nodeManager != s.Kind {
+			return Resolved{}
+		}
+	} else if manager := r.env.NodeManagerForPackage(s.Package); manager != "" {
+		if manager != s.Kind {
+			return Resolved{}
+		}
+		detail = fmt.Sprintf("%s global package %s installed; matched by package list; updating via %s", s.Kind, s.Package, s.Kind)
+	} else if !r.env.NodeBinHasBinary(s.Kind, binary) {
+		return Resolved{}
+	}
+	return Resolved{Pkg: s.Package, Version: s.Version, Detail: detail}
 }

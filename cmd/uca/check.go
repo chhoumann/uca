@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
-	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
 	"github.com/chhoumann/uca/internal/version"
 	"github.com/mattn/go-runewidth"
@@ -27,7 +26,7 @@ const (
 
 type checkResult struct {
 	Agent   agents.Agent
-	Method  string
+	Method  agents.Kind
 	State   checkState
 	Current string
 	Latest  string
@@ -74,23 +73,9 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			var eagerCurrent chan string
-			var eagerCancel context.CancelFunc
-			if checkCtx.Err() == nil && canPrefetchVersion(agent, env) {
-				var eagerCtx context.Context
-				eagerCtx, eagerCancel = context.WithCancel(checkCtx)
-				eagerCurrent = make(chan string, 1)
-				go func() {
-					defer eagerCancel()
-					eagerCurrent <- runVersionCmd(eagerCtx, agent.VersionCmd, !agent.DisableVersionCache)
-				}()
-			}
-			resolved := agentspec.Resolve(agent, env)
+			resolved, current := resolveWithVersion(checkCtx, agent, env)
 			res := checkResult{Agent: agent, Method: resolved.Method, Explain: resolved.Detail}
 			if resolved.Cmd == nil {
-				if eagerCancel != nil {
-					eagerCancel()
-				}
 				res.State = checkMissing
 				res.Reason = resolved.Reason
 				if res.Reason == "" {
@@ -99,14 +84,8 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 				results[i] = res
 				return
 			}
-			latestCh := make(chan string, 1)
-			go func() { latestCh <- env.LatestVersion(checkCtx, resolved.Method, resolved.Pkg, resolved.Version) }()
-			if eagerCurrent != nil {
-				res.Current = <-eagerCurrent
-			} else {
-				res.Current = getVersion(checkCtx, agent, env, resolved.Method, resolved.Pkg, resolved.VersionCmd)
-			}
-			res.Latest = <-latestCh
+			res.Latest = resolved.Latest(checkCtx, env)
+			res.Current = <-current
 			res.State = compareVersions(res.Current, res.Latest)
 			results[i] = res
 		})
@@ -149,6 +128,9 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			detail = fmt.Sprintf("%s (latest unknown)", safeVersion(res.Current))
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
+		if opts.Quiet {
+			continue
+		}
 		if opts.Explain && res.Method != "" {
 			detail = fmt.Sprintf("%s [%s]", detail, res.Method)
 		}
@@ -164,13 +146,13 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 }
 
 type jsonCheckAgent struct {
-	Name    string `json:"name"`
-	Method  string `json:"method,omitempty"`
-	State   string `json:"state"`
-	Current string `json:"current,omitempty"`
-	Latest  string `json:"latest,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Explain string `json:"explain,omitempty"`
+	Name    string      `json:"name"`
+	Method  agents.Kind `json:"method,omitempty"`
+	State   string      `json:"state"`
+	Current string      `json:"current,omitempty"`
+	Latest  string      `json:"latest,omitempty"`
+	Reason  string      `json:"reason,omitempty"`
+	Explain string      `json:"explain,omitempty"`
 }
 
 type jsonCheckReport struct {

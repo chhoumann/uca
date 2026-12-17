@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 )
 
 // loadAgents returns the built-in agents merged with any user-defined agents from
@@ -59,7 +60,11 @@ func loadConfigAgents() ([]agents.Agent, error) {
 
 func parseConfigAgents(data []byte, path string) ([]agents.Agent, error) {
 	var cfg struct {
-		Agents []agents.Agent `json:"agents"`
+		Agents []struct {
+			agents.Agent
+			// Released config files can contain a redundant agent-level ID.
+			LegacyExtensionID string `json:"extensionId,omitempty"`
+		} `json:"agents"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	// Surface keys that match no field. (encoding/json still matches known fields
@@ -71,52 +76,20 @@ func parseConfigAgents(data []byte, path string) ([]agents.Agent, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("parse config %s: unexpected data after JSON object", path)
 	}
-	for i, a := range cfg.Agents {
+	list := make([]agents.Agent, len(cfg.Agents))
+	for i, entry := range cfg.Agents {
+		a := entry.Agent
+		list[i] = a
 		if strings.TrimSpace(a.Name) == "" {
 			return nil, fmt.Errorf("parse config %s: agent #%d is missing a name", path, i+1)
 		}
 		for j, s := range a.Strategies {
-			if !agents.ValidKind(s.Kind) {
-				return nil, fmt.Errorf("parse config %s: agent %q strategy #%d has unknown kind %q", path, a.Name, j+1, s.Kind)
-			}
-			if err := validateStrategy(a, s); err != nil {
+			if err := agentspec.Validate(a, s); err != nil {
 				return nil, fmt.Errorf("parse config %s: agent %q strategy #%d (%s): %w", path, a.Name, j+1, s.Kind, err)
 			}
 		}
 	}
-	return cfg.Agents, nil
-}
-
-// validateStrategy rejects a strategy missing the field its kind cannot work
-// without, so a config mistake fails at load time instead of surfacing as a
-// permanently "missing" agent. Requirements mirror agentspec.Resolve: node
-// strategies additionally need the agent-level binary for bin-dir matching.
-func validateStrategy(a agents.Agent, s agents.UpdateStrategy) error {
-	switch s.Kind {
-	case agents.KindNative:
-		if len(s.Command) == 0 || strings.TrimSpace(s.Command[0]) == "" {
-			return errors.New(`missing "command"`)
-		}
-	case agents.KindBrew, agents.KindPip, agents.KindUv:
-		if strings.TrimSpace(s.Package) == "" {
-			return errors.New(`missing "package"`)
-		}
-	case agents.KindVSCode:
-		if strings.TrimSpace(s.ExtensionID) == "" {
-			return errors.New(`missing "extensionId"`)
-		}
-	case agents.KindNpm, agents.KindPnpm, agents.KindYarn, agents.KindBun:
-		if strings.TrimSpace(s.Package) == "" {
-			return errors.New(`missing "package"`)
-		}
-		if strings.TrimSpace(a.Binary) == "" {
-			return errors.New(`node strategies require the agent "binary" for bin-dir matching`)
-		}
-		if len(s.Command) > 0 && strings.TrimSpace(s.Command[0]) == "" {
-			return errors.New(`empty executable in "command"`)
-		}
-	}
-	return nil
+	return list, nil
 }
 
 // mergeAgents appends user-defined agents to the built-ins; a user agent whose

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 )
 
 func fakeEnv(t *testing.T, scripts map[string]string) *Env {
@@ -52,13 +53,13 @@ func TestNodeLatestVersionCaches(t *testing.T) {
 }
 
 func TestNodeManagerLatestArgsUsesVersionSpec(t *testing.T) {
-	betaWant := map[string][]string{
+	betaWant := map[agents.Kind][]string{
 		agents.KindNpm:  {"npm", "view", "pkg@beta", "version"},
 		agents.KindPnpm: {"pnpm", "view", "pkg@beta", "version", "--silent"},
 		agents.KindYarn: {"yarn", "info", "pkg@beta", "version", "--silent"},
 		agents.KindBun:  {"bun", "info", "-g", "pkg@beta", "version", "--json"},
 	}
-	latestWant := map[string][]string{
+	latestWant := map[agents.Kind][]string{
 		agents.KindNpm:  {"npm", "view", "pkg@latest", "version"},
 		agents.KindPnpm: {"pnpm", "view", "pkg@latest", "version", "--silent"},
 		agents.KindYarn: {"yarn", "info", "pkg@latest", "version", "--silent"},
@@ -78,14 +79,14 @@ func TestLatestVersionDispatch(t *testing.T) {
 	t.Setenv("UCA_NO_REGISTRY_HTTP", "")
 	env := New(context.Background())
 
-	for _, m := range []string{agents.KindNative, agents.KindPip, agents.KindUv, "unknown"} {
-		if got := env.LatestVersion(context.Background(), m, "pkg", "beta"); got != "" {
+	for _, m := range []agents.Kind{agents.KindNative, agents.KindPip, agents.KindUv, "unknown"} {
+		if got := (agentspec.Resolved{Method: m, Pkg: "pkg", Version: "beta"}).Latest(context.Background(), env); got != "" {
 			t.Fatalf("LatestVersion(%q) = %q, want empty", m, got)
 		}
 	}
 
 	env.latestCache[packageQueryKey("pkg", "beta")] = "9.9.9"
-	if got := env.LatestVersion(context.Background(), agents.KindNpm, "pkg", "beta"); got != "9.9.9" {
+	if got := (agentspec.Resolved{Method: agents.KindNpm, Pkg: "pkg", Version: "beta"}).Latest(context.Background(), env); got != "9.9.9" {
 		t.Fatalf("LatestVersion(npm) = %q, want 9.9.9", got)
 	}
 
@@ -96,7 +97,7 @@ func TestLatestVersionDispatch(t *testing.T) {
 	old := marketplaceURL
 	marketplaceURL = srv.URL
 	defer func() { marketplaceURL = old }()
-	if got := env.LatestVersion(context.Background(), agents.KindVSCode, "pub.ext", "ignored"); got != "4.0.7" {
+	if got := (agentspec.Resolved{Method: agents.KindVSCode, Pkg: "pub.ext", Version: "ignored"}).Latest(context.Background(), env); got != "4.0.7" {
 		t.Fatalf("LatestVersion(vscode) = %q, want 4.0.7", got)
 	}
 }

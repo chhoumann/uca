@@ -8,7 +8,7 @@ func TestParseOutput(t *testing.T) {
 		out  string
 		want string
 	}{
-		{name: "empty", out: "", want: "unknown"},
+		{name: "empty", out: "", want: ""},
 		{name: "version_only", out: "1.2.3\n", want: "1.2.3"},
 		{name: "version_only_with_v", out: "v2.0.1\n", want: "v2.0.1"},
 		{name: "first_line_default", out: "claude 2.1.19\n", want: "claude 2.1.19"},

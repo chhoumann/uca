@@ -39,7 +39,7 @@ func printResults(results []result, opts options) {
 		return
 	}
 	for _, res := range results {
-		fmt.Fprintln(os.Stdout, formatResult(res, opts))
+		fmt.Fprintln(os.Stdout, formatResult(res))
 		if opts.Explain {
 			if line := formatExplain(res); line != "" {
 				fmt.Fprintln(os.Stdout, line)
@@ -61,9 +61,9 @@ func dryRunPlanLines(results []result) []string {
 	lines := make([]string, 0, len(results))
 	printedCmd := map[string]bool{}
 	for i, res := range results {
-		if res.Status != agents.StatusUpdated {
+		if res.Status != agents.StatusDryRun {
 			// skipped / other: print individually, in place.
-			lines = append(lines, formatResult(res, options{DryRun: true}))
+			lines = append(lines, formatResult(res))
 			continue
 		}
 		if printedCmd[res.UpdateCmd] {
@@ -72,7 +72,7 @@ func dryRunPlanLines(results []result) []string {
 		printedCmd[res.UpdateCmd] = true
 		names := []string{res.Agent.Name}
 		for _, other := range results[i+1:] {
-			if other.Status == agents.StatusUpdated && other.UpdateCmd == res.UpdateCmd {
+			if other.Status == agents.StatusDryRun && other.UpdateCmd == res.UpdateCmd {
 				names = append(names, other.Agent.Name)
 			}
 		}
@@ -90,7 +90,7 @@ func printExplainDetails(results []result) {
 	}
 }
 
-func formatResult(res result, opts options) string {
+func formatResult(res result) string {
 	name := res.Agent.Name
 	switch res.Status {
 	case agents.StatusSkipped:
@@ -101,10 +101,9 @@ func formatResult(res result, opts options) string {
 			return fmt.Sprintf("%s: failed (%s; %s -> %s (%s))", name, reason, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
 		}
 		return fmt.Sprintf("%s: failed (%s -> %s (%s))", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
+	case agents.StatusDryRun:
+		return fmt.Sprintf("%s: %s", name, res.UpdateCmd)
 	case agents.StatusUpdated:
-		if opts.DryRun {
-			return fmt.Sprintf("%s: %s", name, res.UpdateCmd)
-		}
 		return fmt.Sprintf("%s: %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
 	case agents.StatusUnchanged:
 		return fmt.Sprintf("%s: unchanged %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
@@ -121,15 +120,15 @@ func formatExplain(res result) string {
 }
 
 type jsonAgentResult struct {
-	Name            string `json:"name"`
-	Method          string `json:"method,omitempty"`
-	Status          string `json:"status"`
-	Reason          string `json:"reason,omitempty"`
-	Before          string `json:"before,omitempty"`
-	After           string `json:"after,omitempty"`
-	DurationSeconds int    `json:"durationSeconds"`
-	UpdateCmd       string `json:"updateCmd,omitempty"`
-	Explain         string `json:"explain,omitempty"`
+	Name            string      `json:"name"`
+	Method          agents.Kind `json:"method,omitempty"`
+	Status          string      `json:"status"`
+	Reason          string      `json:"reason,omitempty"`
+	Before          string      `json:"before,omitempty"`
+	After           string      `json:"after,omitempty"`
+	DurationSeconds int         `json:"durationSeconds"`
+	UpdateCmd       string      `json:"updateCmd,omitempty"`
+	Explain         string      `json:"explain,omitempty"`
 }
 
 type jsonReport struct {
@@ -139,17 +138,11 @@ type jsonReport struct {
 	Summary      map[string]int    `json:"summary"`
 }
 
-// jsonStatus normalizes the internal status into a stable, self-describing token
-// for machine consumers (dry-run surfaces as its own status rather than
-// "updated" with reason "dry-run").
 func jsonStatus(res result) string {
-	if res.Status == agents.StatusUpdated && res.Reason == agents.ReasonDryRun {
-		return "dry-run"
-	}
 	if res.Status == "" {
 		return "unknown"
 	}
-	return res.Status
+	return string(res.Status)
 }
 
 func buildReport(results []result, unknown []string, opts options) jsonReport {
@@ -161,15 +154,11 @@ func buildReport(results []result, unknown []string, opts options) jsonReport {
 	}
 	for _, res := range results {
 		status := jsonStatus(res)
-		reason := res.Reason
-		if status == "dry-run" {
-			reason = "" // redundant with the status
-		}
 		report.Agents = append(report.Agents, jsonAgentResult{
 			Name:            res.Agent.Name,
 			Method:          res.Method,
 			Status:          status,
-			Reason:          reason,
+			Reason:          res.Reason,
 			Before:          res.Before,
 			After:           res.After,
 			DurationSeconds: int(res.Duration.Round(time.Second).Seconds()),
@@ -204,7 +193,7 @@ func printLogs(results []result, opts options) {
 		if res.Status != agents.StatusFailed && !showVerbose {
 			continue
 		}
-		key := res.UpdateCmd + "\n" + res.Status + "\n" + res.Log
+		key := res.UpdateCmd + "\n" + string(res.Status) + "\n" + res.Log
 		group := groups[key]
 		if group == nil {
 			group = &logGroup{log: res.Log}
@@ -231,6 +220,7 @@ func printLog(agentName, log string) {
 }
 
 func printSummary(results []result, unknown []string) {
+	planned := []string{}
 	updated := []string{}
 	unchanged := []string{}
 	skippedMissing := []string{}
@@ -240,6 +230,8 @@ func printSummary(results []result, unknown []string) {
 
 	for _, res := range results {
 		switch res.Status {
+		case agents.StatusDryRun:
+			planned = append(planned, res.Agent.Name)
 		case agents.StatusUpdated:
 			updated = append(updated, res.Agent.Name)
 		case agents.StatusUnchanged:
@@ -258,6 +250,7 @@ func printSummary(results []result, unknown []string) {
 		}
 	}
 
+	printSummaryLine("dry-run", planned)
 	printSummaryLine("updated", updated)
 	printSummaryLine("unchanged", unchanged)
 	printSummaryLine("skipped (missing)", skippedMissing)

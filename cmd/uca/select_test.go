@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
 )
 
@@ -134,23 +135,23 @@ func TestPrewarmNeeds(t *testing.T) {
 	tests := []struct {
 		name string
 		in   []agents.Agent
-		want detect.PrewarmNeeds
+		want agentspec.PrewarmNeeds
 	}{
-		{name: "empty", in: nil, want: detect.PrewarmNeeds{}},
+		{name: "empty", in: nil, want: agentspec.PrewarmNeeds{}},
 		{
 			name: "native only needs nothing",
 			in:   []agents.Agent{{Name: "claude", Binary: "claude", Strategies: []agents.UpdateStrategy{{Kind: agents.KindNative}}}},
-			want: detect.PrewarmNeeds{},
+			want: agentspec.PrewarmNeeds{},
 		},
 		{
 			name: "node strategy needs node",
 			in:   []agents.Agent{{Name: "codex", Binary: "codex", Strategies: []agents.UpdateStrategy{{Kind: agents.KindNpm, Package: "p"}}}},
-			want: detect.PrewarmNeeds{Node: true},
+			want: agentspec.PrewarmNeeds{Node: true},
 		},
 		{
-			name: "extension id implies vscode (version fallback)",
-			in:   []agents.Agent{{Name: "cline", ExtensionID: "x.y", Strategies: []agents.UpdateStrategy{{Kind: agents.KindBun, Package: "p"}}}},
-			want: detect.PrewarmNeeds{Node: true, VSCode: true},
+			name: "node and vscode strategies",
+			in:   []agents.Agent{{Name: "cline", Strategies: []agents.UpdateStrategy{{Kind: agents.KindBun, Package: "p"}, {Kind: agents.KindVSCode, ExtensionID: "x.y"}}}},
+			want: agentspec.PrewarmNeeds{Node: true, VSCode: true},
 		},
 		{
 			name: "brew pip uv vscode",
@@ -159,12 +160,12 @@ func TestPrewarmNeeds(t *testing.T) {
 				{Name: "aider", Strategies: []agents.UpdateStrategy{{Kind: agents.KindUv, Package: "a"}, {Kind: agents.KindPip, Package: "a"}}},
 				{Name: "roocode", Strategies: []agents.UpdateStrategy{{Kind: agents.KindVSCode, ExtensionID: "r.r"}}},
 			},
-			want: detect.PrewarmNeeds{Brew: true, Pip: true, Uv: true, VSCode: true},
+			want: agentspec.PrewarmNeeds{Brew: true, Pip: true, Uv: true, VSCode: true},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := prewarmNeeds(tt.in); got != tt.want {
+			if got := agentspec.Needs(tt.in); got != tt.want {
 				t.Fatalf("prewarmNeeds = %+v, want %+v", got, tt.want)
 			}
 		})
@@ -200,7 +201,7 @@ func TestNodePackagesIncludesSecondaryPackages(t *testing.T) {
 
 func TestExtensionIDsDeduplicatesCaseInsensitively(t *testing.T) {
 	selected := []agents.Agent{
-		{ExtensionID: "RooVeterinaryInc.roo-cline", Strategies: []agents.UpdateStrategy{{Kind: agents.KindVSCode, ExtensionID: "rooveterinaryinc.roo-cline"}}},
+		{Strategies: []agents.UpdateStrategy{{Kind: agents.KindVSCode, ExtensionID: "RooVeterinaryInc.roo-cline"}, {Kind: agents.KindVSCode, ExtensionID: "rooveterinaryinc.roo-cline"}}},
 	}
 	got := extensionIDs(selected)
 	if len(got) != 1 || got[0] != "RooVeterinaryInc.roo-cline" {

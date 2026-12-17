@@ -86,9 +86,21 @@ Serial update:
 uca --serial
 ```
 
-Dry run only for claude + codex:
-```bash
-uca --only claude,codex --dry-run
+Preview updates for claude and codex
+
+```console
+$ uca --only claude,codex --dry-run
+claude: claude update
+codex: npm install -g @openai/codex@latest
+dry-run: claude codex
+```
+
+Show only the check summary
+
+```console
+$ uca --check --quiet --only codex,gemini
+outdated: codex
+up-to-date: gemini
 ```
 
 Explain detection and method:
@@ -120,7 +132,7 @@ When `opencode` and `opencode2` belong to the same package, UCA updates that pac
 
 ## Live output
 
-When `uca` is run in a TTY, it shows a live status dashboard with progress, versions, and timings for installed agents. It also prints an instant boot line and streams agents into the dashboard as they’re detected. When output is piped (or `--quiet`), it prints only completed lines and the summary.
+When `uca` is run in a TTY, it shows a live status dashboard with progress, versions, and timings for installed agents. It also prints an instant boot line and streams agents into the dashboard as they’re detected. Piped output includes completed lines and the summary. Use `--quiet` to suppress per-agent lines, including in `--check` mode.
 
 
 ## Custom agents (config)
@@ -141,7 +153,7 @@ A strategy is one update mechanism, tried in order. Each kind requires the
 field it cannot work without, validated at load time: `native` needs
 `command`; `npm`/`pnpm`/`yarn`/`bun` need `package` (plus the agent-level
 `binary` for bin-dir matching, one strategy per manager you use);
-`brew`/`pip`/`uv` need `package`; `vscode` needs `extensionId`.
+`brew`/`pip`/`uv` need `package`. Put `extensionId` on the `vscode` strategy. Only that strategy reads the extension version.
 
 ## Detection strategy
 
@@ -157,8 +169,9 @@ If a tool is installed but managed by an unknown method, it is marked as manual 
 
 ## Performance & reliability notes
 
-- Node-based agents are updated in batch per package manager when possible (e.g. one `npm install -g ...@latest` for multiple npm-managed agents).
-- Updates that mutate global package manager state are serialized per manager (e.g. only one `npm` global update at a time).
+- Node strategies with a custom `command` or a version spec run individually. Other Node packages share one install per manager.
+- Both previews and updates exclude packages confirmed current from the install command. Use `--force` to include them. If exact metadata is unavailable, the command stays in the plan.
+- Version probes can run concurrently. Each manager runs one update at a time and refreshes the affected versions before the next update.
 - Cursor's `cursor-agent` fallback is selected only when detecting the installed CLI; failed `agent update` runs are reported as failures rather than retried with `cursor-agent`.
 
 ## Output (default)
@@ -172,7 +185,9 @@ skipped (missing): cursor
 
 ### JSON output (`--json`)
 
-Update and dry-run runs emit `{ "dryRun": bool, "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `status` (`updated`, `unchanged`, `skipped`, `failed`, `dry-run`, or `unknown`), `durationSeconds`, and optional `method`, `reason`, `before`, `after`, `updateCmd`, and `explain`.
+Unavailable versions are omitted from JSON.
+
+Updates and dry runs emit `{ "dryRun": bool, "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `status` (`updated`, `unchanged`, `skipped`, `failed`, `dry-run`, or `unknown`), `durationSeconds`, and optional `method`, `reason`, `before`, `after`, `updateCmd`, and `explain`.
 
 `--check --json` emits `{ "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `state` (`up-to-date`, `outdated`, `unknown`, or `missing`), and optional `method`, `current`, `latest`, `reason`, and `explain`.
 

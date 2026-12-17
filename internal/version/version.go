@@ -44,7 +44,7 @@ func FormatWithToken(before, newVersion string) string {
 		return ""
 	}
 	before = strings.TrimSpace(before)
-	if before == "" || before == "unknown" {
+	if before == "" {
 		return newVersion
 	}
 	token, ok := ExtractToken(before)
@@ -90,7 +90,7 @@ func Same(a, b string) bool {
 func ParseOutput(out string) string {
 	trimmed := strings.TrimSpace(StripANSI(out))
 	if trimmed == "" {
-		return "unknown"
+		return ""
 	}
 	first := ""
 	withToken := ""
@@ -117,10 +117,10 @@ func ParseOutput(out string) string {
 	if withToken != "" {
 		return withToken
 	}
-	if first != "" {
-		return first
+	if first == "unknown" {
+		return ""
 	}
-	return "unknown"
+	return first
 }
 
 // isVersionOnlyLine reports whether line is nothing but a version.

@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/chhoumann/uca/internal/agents"
@@ -438,6 +441,153 @@ func TestCanPrefetchVersion(t *testing.T) {
 		t.Fatal("cursor (strategy overrides binary/versionCmd) should not prefetch")
 	}
 	if canPrefetchVersion(defaultAgent(t, "cline"), env) {
-		t.Fatal("cline (has ExtensionID) should not prefetch")
+		t.Fatal("cline (has a VS Code strategy) should not prefetch")
+	}
+}
+
+func TestDryRunReportsPlan(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
+	withFakeCommands(t, map[string]fakeCommand{"claude": {version: "1.0.0"}})
+	out := captureStdout(t, func() {
+		results := runAllWithEvents(t.Context(), []agents.Agent{defaultAgent(t, "claude")}, newTestEnv(), options{DryRun: true}, nil)
+		printSummary(results, nil)
+	})
+	if out != "dry-run: claude\n" {
+		t.Errorf("preview claimed an update: %q", out)
+	}
+	out = captureStdout(t, func() {
+		runAllWithUI(t.Context(), []agents.Agent{defaultAgent(t, "claude")}, newTestEnv(), options{DryRun: true})
+	})
+	if !strings.Contains(out, "1/1  dry-run:1") || strings.Contains(out, "ok:") {
+		t.Fatalf("dashboard counted previews as successful updates: %q", out)
+	}
+}
+
+func TestNodeCustomCommand(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		record := filepath.Join(t.TempDir(), "calls")
+		env := nodeIntegrationEnv(t, map[string]string{
+			"npm":    fakeNpm(record, []string{"pkg-one", "pkg-two"}, false, ""),
+			"custom": "#!/bin/sh\necho \"$# $1\" >> " + shellQuote(record) + "\n",
+		})
+		list := nodeTestAgents()[:n]
+		list[0].Strategies[0].Command = []string{"custom", "my flags"}
+		preview := runAllWithEvents(t.Context(), list, env, options{DryRun: true}, nil)
+		if preview[0].UpdateCmd != `custom "my flags"` {
+			t.Errorf("%d agents: preview replaced custom command with %q", n, preview[0].UpdateCmd)
+		}
+		runAllWithEvents(t.Context(), list, env, options{Serial: true}, nil)
+		want := "1 my flags"
+		if n == 2 {
+			want += "\ninstall -g pkg-two@latest"
+		}
+		if got := recordedCalls(t, record); got != want {
+			t.Errorf("%d agents: batching replaced custom command, calls %q", n, got)
+		}
+	}
+}
+
+func twoInstalledPackages(t *testing.T) string {
+	t.Helper()
+	prefix := t.TempDir()
+	for pkg, v := range map[string]string{"pkg-one": "2.0.0", "pkg-two": "1.0.0"} {
+		dir := filepath.Join(prefix, "lib", "node_modules", pkg)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"`+pkg+`","version":"`+v+`"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return filepath.Join(prefix, "bin")
+}
+
+func TestPartialNodeBatch(t *testing.T) {
+	record := filepath.Join(t.TempDir(), "calls")
+	env := nodeIntegrationEnv(t, map[string]string{"npm": fakeNpmWithBinDir(record, twoInstalledPackages(t), nil, false, "2.0.0")})
+	results := runAllWithEvents(t.Context(), nodeTestAgents(), env, options{}, nil)
+	if got := recordedCalls(t, record); got != "install -g pkg-two@latest" {
+		t.Fatalf("batch reinstalled current package: %q", got)
+	}
+	if results[0].Status != agents.StatusUnchanged || results[1].UpdateCmd != "npm install -g pkg-two@latest" {
+		t.Fatalf("filtered results: %+v", results)
+	}
+}
+
+func TestSameManagerConcurrentProbesSerialUpdates(t *testing.T) {
+	// Neither probe can finish until both reach the registry. A lock across
+	// reads makes the first request hit the registry client's own timeout.
+	var started atomic.Int32
+	both := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if started.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			_, _ = w.Write([]byte(`{"version":"3.0.0"}`))
+		case <-r.Context().Done():
+			t.Error("manager lock serialized registry probes")
+		}
+	}))
+	defer server.Close()
+	record := filepath.Join(t.TempDir(), "calls")
+	script := `#!/bin/sh
+if [ -f "$CALLS" ]; then echo "refresh ${0##*/}" >> "$CALLS"; fi
+echo 1.0.0
+`
+	env := nodeIntegrationEnv(t, map[string]string{
+		"npm": fakeNpmWithBinDir(record, twoInstalledPackages(t), nil, false, ""),
+		"one": script, "two": script,
+	})
+	t.Setenv("CALLS", record)
+	t.Setenv("UCA_NO_REGISTRY_HTTP", "")
+	t.Setenv("npm_config_registry", server.URL)
+	list := nodeTestAgents()
+	for _, a := range list {
+		a.Strategies[0].Version = "beta"
+	}
+	runAllWithEvents(t.Context(), list, env, options{}, nil)
+	one := "install -g pkg-one@beta\nrefresh one"
+	two := "install -g pkg-two@beta\nrefresh two"
+	if got := recordedCalls(t, record); got != one+"\n"+two && got != two+"\n"+one {
+		t.Fatalf("installs and refreshes must serialize: %q", got)
+	}
+	if started.Load() != 2 {
+		t.Fatalf("expected two registry probes, got %d", started.Load())
+	}
+}
+
+func TestShimRefresh(t *testing.T) {
+	_, env := fakePathEnv(t, map[string]string{"claude": `#!/bin/sh
+case "$1" in
+update) echo 2.0.0 > "$HOME/version" ;;
+--version) if [ -f "$HOME/version" ]; then echo 2.0.0; else echo 1.0.0; fi ;;
+esac
+`})
+	t.Setenv("UCA_NO_VERSION_CACHE", "")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	prev := verCache
+	verCache = vercache.Open()
+	t.Cleanup(func() { verCache = prev })
+	agent := defaultAgent(t, "claude")
+	res := runAllWithEvents(t.Context(), []agents.Agent{agent}, env, options{}, nil)[0]
+	if res.Before != "1.0.0" || res.After != "2.0.0" {
+		t.Fatalf("stale shim version: %s -> %s", res.Before, res.After)
+	}
+	if v, ok := verCache.Get(agent.VersionCmd); !ok || v != "2.0.0" {
+		t.Fatalf("stale cache after update: %q", v)
+	}
+}
+
+func TestNodeVersionNeverUsesExtension(t *testing.T) {
+	list, err := parseConfigAgents([]byte(`{"agents":[{"name":"mixed","binary":"mixed","extensionId":"example.foo","strategies":[{"kind":"npm","package":"mixed"},{"kind":"vscode","extensionId":"example.foo"}]}]}`), "cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := nodeIntegrationEnv(t, map[string]string{"npm": fakeNpm("", []string{"mixed"}, false, ""), "code": "#!/bin/sh\necho example.foo@7.8.9\n"})
+	res := runAllWithEvents(t.Context(), list, env, options{DryRun: true}, nil)[0]
+	if res.Method != "npm" || res.Before != "" {
+		t.Fatalf("npm version must be empty without a CLI, got %s %q", res.Method, res.Before)
 	}
 }

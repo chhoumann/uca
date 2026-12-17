@@ -45,7 +45,7 @@ func TestOpenCode2SupportsStableAndBetaPackages(t *testing.T) {
 	if !reflect.DeepEqual(agent.VersionCmd, wantVersion) {
 		t.Fatalf("VersionCmd = %#v, want %#v", agent.VersionCmd, wantVersion)
 	}
-	wantKinds := []string{KindNpm, KindPnpm, KindYarn, KindBun, KindNpm, KindPnpm, KindYarn, KindBun}
+	wantKinds := []Kind{KindNpm, KindPnpm, KindYarn, KindBun, KindNpm, KindPnpm, KindYarn, KindBun}
 	if len(agent.Strategies) != len(wantKinds) {
 		t.Fatalf("Strategies count = %d, want %d", len(agent.Strategies), len(wantKinds))
 	}
@@ -121,7 +121,7 @@ func TestMuseUsesActiveLauncher(t *testing.T) {
 func TestStrategyOrderingContracts(t *testing.T) {
 	label := func(s UpdateStrategy) string {
 		if s.Kind != KindNative {
-			return s.Kind
+			return string(s.Kind)
 		}
 		target := s.Binary
 		if target == "" && len(s.Command) > 0 {
@@ -136,12 +136,12 @@ func TestStrategyOrderingContracts(t *testing.T) {
 	}{
 		{
 			agent:  "grok",
-			want:   []string{KindNpm, KindPnpm, KindYarn, KindBun, "native:grok"},
+			want:   []string{"npm", "pnpm", "yarn", "bun", "native:grok"},
 			reason: "native last so a node-manager install wins when present",
 		},
 		{
 			agent:  "omp",
-			want:   []string{"native:omp", KindBrew, KindBun},
+			want:   []string{"native:omp", "brew", "bun"},
 			reason: "native first: omp update refreshes the registry, a plain brew upgrade may not",
 		},
 		{
@@ -161,28 +161,5 @@ func TestStrategyOrderingContracts(t *testing.T) {
 				t.Fatalf("%s strategy order = %v, want %v (%s)", tt.agent, got, tt.want, tt.reason)
 			}
 		})
-	}
-}
-
-func TestIsNodeKind(t *testing.T) {
-	tests := []struct {
-		kind string
-		want bool
-	}{
-		{KindNpm, true},
-		{KindPnpm, true},
-		{KindYarn, true},
-		{KindBun, true},
-		{KindNative, false},
-		{KindBrew, false},
-		{KindPip, false},
-		{KindUv, false},
-		{KindVSCode, false},
-		{"", false},
-	}
-	for _, tt := range tests {
-		if got := IsNodeKind(tt.kind); got != tt.want {
-			t.Errorf("IsNodeKind(%q) = %v, want %v", tt.kind, got, tt.want)
-		}
 	}
 }
