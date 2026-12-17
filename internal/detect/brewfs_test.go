@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 )
 
 // TestBrewLatestCLIFallback exercises the `brew info` CLI fallback via a fake
@@ -15,10 +16,10 @@ func TestBrewLatestCLIFallback(t *testing.T) {
 	env := fakeEnv(t, map[string]string{
 		"brew": "#!/bin/sh\necho '{\"formulae\":[{\"versions\":{\"stable\":\"1.2.3\"}}]}'\n",
 	})
-	if got := env.brewLatest(context.Background(), "copilot-cli"); got != "1.2.3" {
-		t.Fatalf("brewLatest = %q, want 1.2.3", got)
+	if got := env.BrewLatest(context.Background(), "copilot-cli"); got != "1.2.3" {
+		t.Fatalf("BrewLatest = %q, want 1.2.3", got)
 	}
-	if got := env.LatestVersion(context.Background(), agents.KindBrew, "copilot-cli", "ignored"); got != "1.2.3" {
+	if got := (agentspec.Resolved{Method: agents.KindBrew, Pkg: "copilot-cli", Version: "ignored"}).Latest(context.Background(), env); got != "1.2.3" {
 		t.Fatalf("LatestVersion(brew) = %q, want 1.2.3", got)
 	}
 }

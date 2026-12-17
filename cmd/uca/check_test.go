@@ -139,3 +139,12 @@ func TestPrintCheckAlignsNamesByCellWidth(t *testing.T) {
 		t.Fatalf("check details misaligned after wide or combining characters: %q", out)
 	}
 }
+
+func TestQuietCheckSummaryOnly(t *testing.T) {
+	out := captureStdout(t, func() {
+		printCheck([]checkResult{{Agent: agents.Agent{Name: "two"}, State: checkOutdated, Current: "1.0.0", Latest: "2.0.0"}}, nil, options{Quiet: true})
+	})
+	if out != "outdated: two\n" {
+		t.Fatalf("quiet check printed per-agent details: %q", out)
+	}
+}

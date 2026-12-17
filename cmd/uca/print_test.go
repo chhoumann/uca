@@ -12,10 +12,10 @@ import (
 func TestDryRunPlanLinesGroupsBatch(t *testing.T) {
 	batch := "bun add -g @openai/codex@latest opencode-ai@latest"
 	results := []result{
-		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusUpdated, Reason: "dry-run", UpdateCmd: "claude update"},
-		{Agent: agents.Agent{Name: "codex"}, Status: agents.StatusUpdated, Reason: "dry-run", UpdateCmd: batch},
+		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusDryRun, UpdateCmd: "claude update"},
+		{Agent: agents.Agent{Name: "codex"}, Status: agents.StatusDryRun, UpdateCmd: batch},
 		{Agent: agents.Agent{Name: "gemini"}, Status: agents.StatusSkipped, Reason: agents.ReasonMissing},
-		{Agent: agents.Agent{Name: "opencode"}, Status: agents.StatusUpdated, Reason: "dry-run", UpdateCmd: batch},
+		{Agent: agents.Agent{Name: "opencode"}, Status: agents.StatusDryRun, UpdateCmd: batch},
 	}
 	lines := dryRunPlanLines(results)
 	want := []string{
@@ -33,7 +33,7 @@ func TestBuildReport(t *testing.T) {
 		{Agent: agents.Agent{Name: "claude"}, Method: "native", Status: agents.StatusUpdated, Before: "1", After: "2", Duration: 8 * time.Second, UpdateCmd: "claude update"},
 		{Agent: agents.Agent{Name: "codex"}, Method: "bun", Status: agents.StatusUnchanged, Before: "1", After: "1"},
 		{Agent: agents.Agent{Name: "gemini"}, Status: agents.StatusSkipped, Reason: "missing"},
-		{Agent: agents.Agent{Name: "amp"}, Method: "native", Status: agents.StatusUpdated, Reason: "dry-run", Before: "1", After: "1", UpdateCmd: "amp update", Explain: "binary amp found"},
+		{Agent: agents.Agent{Name: "amp"}, Method: "native", Status: agents.StatusDryRun, Before: "1", After: "1", UpdateCmd: "amp update", Explain: "binary amp found"},
 		{Agent: agents.Agent{Name: "droid"}, Method: "native", Status: agents.StatusFailed, Reason: "timeout"},
 	}
 	rep := buildReport(results, []string{"bogus"}, options{})
@@ -72,7 +72,7 @@ func TestJSONStatus(t *testing.T) {
 		res  result
 		want string
 	}{
-		{name: "dry-run", res: result{Status: agents.StatusUpdated, Reason: "dry-run"}, want: "dry-run"},
+		{name: "dry-run", res: result{Status: agents.StatusDryRun}, want: "dry-run"},
 		{name: "updated", res: result{Status: agents.StatusUpdated}, want: "updated"},
 		{name: "unchanged", res: result{Status: agents.StatusUnchanged}, want: "unchanged"},
 		{name: "skipped", res: result{Status: agents.StatusSkipped, Reason: "missing"}, want: "skipped"},

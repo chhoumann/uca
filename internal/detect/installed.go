@@ -53,28 +53,19 @@ func (e *Env) NodePackageForBinary(name string) string {
 // NodeInstalledVersion returns the exact installed version of a global node
 // package by reading its package.json. Only npm and bun have confidently
 // derivable global package dirs; other managers return "".
-func (e *Env) NodeInstalledVersion(kind, pkg string) string {
+func (e *Env) NodeInstalledVersion(kind agents.Kind, pkg string) string {
 	pkg = strings.TrimSpace(pkg)
 	if pkg == "" {
 		return ""
 	}
-	var nodeModules string
-	switch kind {
-	case agents.KindNpm:
-		prefix := e.npmPrefix()
-		if prefix == "" {
-			return ""
+	for _, def := range nodeManagerDefs {
+		if def.kind == kind && def.modulesDir != nil {
+			if dir := def.modulesDir(e); dir != "" {
+				return packageJSONVersion(filepath.Join(dir, filepath.FromSlash(pkg), "package.json"))
+			}
 		}
-		nodeModules = globalNodeModulesDir(prefix)
-	case agents.KindBun:
-		nodeModules = bunGlobalNodeModulesDir(e.nodeBinDir(agents.KindBun))
-	default:
-		return ""
 	}
-	if nodeModules == "" {
-		return ""
-	}
-	return packageJSONVersion(filepath.Join(nodeModules, filepath.FromSlash(pkg), "package.json"))
+	return ""
 }
 
 // bunGlobalNodeModulesDir derives bun's global package dir from its global bin

@@ -1,7 +1,7 @@
 // Package vercache persists the output of agent version commands between runs,
 // keyed by the resolved binary's identity (path, size, mtime) plus the argv.
-// Any update rewrites the binary, changing the key, so a hit is always current;
-// a miss simply reruns the command. Version CLIs are often Node startups taking
+// Rewriting the binary changes the key. Updates behind shims require a refresh.
+// A miss simply reruns the command. Version CLIs are often Node startups taking
 // 0.3-0.6s each, so this turns repeat `uca -n` / `uca --check` version reads
 // into stat calls.
 //
@@ -99,7 +99,7 @@ func (c *Cache) Get(args []string) (string, bool) {
 // Put records a version result. Empty or "unknown" results are not cached, so
 // a transient failure never masks a later successful read.
 func (c *Cache) Put(args []string, version string) {
-	if c == nil || version == "" || version == "unknown" {
+	if c == nil {
 		return
 	}
 	k := key(args)
@@ -109,7 +109,11 @@ func (c *Cache) Put(args []string, version string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.load()
-	c.entries[k] = entry{Version: version, StoredAt: time.Now().Unix()}
+	if version == "" || version == "unknown" {
+		delete(c.entries, k)
+	} else {
+		c.entries[k] = entry{Version: version, StoredAt: time.Now().Unix()}
+	}
 	c.dirty = true
 }
 

@@ -17,7 +17,7 @@ import (
 // the latest" without ~0.5-0.7s of Ruby startup per brew invocation. Anything
 // ambiguous falls back to the brew CLI.
 
-func (e *Env) brewLatest(ctx context.Context, formula string) string {
+func (e *Env) BrewLatest(ctx context.Context, formula string) string {
 	if formula == "" {
 		return ""
 	}

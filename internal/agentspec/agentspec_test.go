@@ -42,7 +42,7 @@ func TestNodeUpdateCommandUsesLatestTag(t *testing.T) {
 func TestNodeBatchUpdateCommand(t *testing.T) {
 	tests := []struct {
 		name string
-		kind string
+		kind agents.Kind
 		pkgs []string
 		want []string
 	}{
@@ -62,8 +62,41 @@ func TestNodeBatchUpdateCommand(t *testing.T) {
 	}
 }
 
-func TestShouldLockKind(t *testing.T) {
-	if !ShouldLockKind(agents.KindBrew) || ShouldLockKind(agents.KindNative) {
-		t.Fatal("ShouldLockKind wrong")
+func TestLockKey(t *testing.T) {
+	if (Resolved{Method: agents.KindBrew}).LockKey() != agents.KindBrew || (Resolved{Method: agents.KindNative}).LockKey() != "" {
+		t.Fatal("brew must use its own lock and native updates must run independently")
+	}
+}
+
+func TestIsNodeKind(t *testing.T) {
+	tests := []struct {
+		kind agents.Kind
+		want bool
+	}{
+		{agents.KindNpm, true},
+		{agents.KindPnpm, true},
+		{agents.KindYarn, true},
+		{agents.KindBun, true},
+		{agents.KindNative, false},
+		{agents.KindBrew, false},
+		{agents.KindPip, false},
+		{agents.KindUv, false},
+		{agents.KindVSCode, false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := IsNodeKind(tt.kind); got != tt.want {
+			t.Errorf("IsNodeKind(%q) = %v, want %v", tt.kind, got, tt.want)
+		}
+	}
+}
+
+func TestDefaultStrategies(t *testing.T) {
+	for _, a := range agents.Default() {
+		for _, s := range a.Strategies {
+			if err := Validate(a, s); err != nil {
+				t.Errorf("%s (%s): %v", a.Name, s.Kind, err)
+			}
+		}
 	}
 }

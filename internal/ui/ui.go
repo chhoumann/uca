@@ -18,22 +18,16 @@ import (
 	"golang.org/x/term"
 )
 
-// statusDryRun and statusManual are presentation-only statuses derived from
-// (StatusUpdated, ReasonDryRun) and (StatusSkipped, ReasonManualInstall) for
-// label, icon, and color selection; the orchestrator never emits them.
-const (
-	statusDryRun = "dry-run"
-	statusManual = "manual"
-)
+const statusManual agents.Status = "manual"
 
 // Row is one agent's line in the dashboard.
 type Row struct {
 	Name     string
-	Status   string
+	Status   agents.Status
 	Before   string
 	After    string
 	Reason   string
-	Method   string
+	Method   agents.Kind
 	Start    time.Time
 	Duration time.Duration
 	Visible  bool
@@ -44,9 +38,9 @@ type Row struct {
 type Event struct {
 	Index    int
 	Phase    string
-	Status   string
+	Status   agents.Status
 	Reason   string
-	Method   string
+	Method   agents.Kind
 	Before   string
 	After    string
 	Duration time.Duration
@@ -62,6 +56,7 @@ type Renderer struct {
 	UseColor   bool
 	UseUnicode bool
 	Width      int
+	DryRun     bool
 }
 
 // NewRenderer builds a Renderer with capabilities detected from the environment.
@@ -198,6 +193,7 @@ func (r *Renderer) RenderFrame(rows []Row, nameWidth int, start time.Time, expla
 
 func (r *Renderer) renderDashboard(rows []Row, nameWidth int, start time.Time, explain bool, detected, total int) string {
 	completed := 0
+	planned := 0
 	updated := 0
 	unchanged := 0
 	failed := 0
@@ -207,10 +203,11 @@ func (r *Renderer) renderDashboard(rows []Row, nameWidth int, start time.Time, e
 			continue
 		}
 		visibleRows = append(visibleRows, row)
-		if row.Status == agents.StatusUpdated || row.Status == agents.StatusUnchanged || row.Status == agents.StatusSkipped || row.Status == agents.StatusFailed {
-			completed++
-		}
 		switch row.Status {
+		case agents.StatusPending, agents.StatusUpdating:
+			continue
+		case agents.StatusDryRun:
+			planned++
 		case agents.StatusUpdated:
 			updated++
 		case agents.StatusUnchanged:
@@ -218,8 +215,17 @@ func (r *Renderer) renderDashboard(rows []Row, nameWidth int, start time.Time, e
 		case agents.StatusFailed:
 			failed++
 		}
+		completed++
 	}
-	header := fmt.Sprintf("uca  %s  %d/%d  ok:%d same:%d fail:%d  %s", spinnerGlyph(time.Since(start), r.UseUnicode), completed, len(visibleRows), updated, unchanged, failed, fmtElapsed(time.Since(start)))
+	counts := fmt.Sprintf("ok:%d same:%d fail:%d", updated, unchanged, failed)
+	preview := r.DryRun || planned > 0
+	if preview {
+		counts = fmt.Sprintf("dry-run:%d same:%d", planned, unchanged)
+	}
+	header := fmt.Sprintf("uca  %s  %d/%d  %s  %s", spinnerGlyph(time.Since(start), r.UseUnicode), completed, len(visibleRows), counts, fmtElapsed(time.Since(start)))
+	if width := r.effectiveWidth(); preview && width > 0 && runewidth.StringWidth(header) > width {
+		header = counts
+	}
 	// Only advertise detection progress while it is genuinely ongoing. Once any
 	// row has finished, a lingering "detecting" suffix is misleading (this shows
 	// up in dry-run, where detect and finish events are emitted back-to-back).
@@ -290,7 +296,7 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 		if !row.Start.IsZero() {
 			elapsed = fmtElapsed(time.Since(row.Start))
 		}
-	case agents.StatusUpdated, agents.StatusUnchanged, statusDryRun:
+	case agents.StatusUpdated, agents.StatusUnchanged, agents.StatusDryRun:
 		version = r.versionTransition(row.Before, row.After)
 		elapsed = fmtElapsed(row.Duration)
 	case agents.StatusFailed:
@@ -306,10 +312,10 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 	}
 
 	if explain && info == "" && row.Method != "" {
-		info = row.Method
+		info = string(row.Method)
 	}
 
-	if status == statusDryRun {
+	if status == agents.StatusDryRun {
 		info = "preview"
 	}
 
@@ -318,7 +324,12 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 	}
 
 	prefix := runewidth.FillRight(row.Name, nameWidth) + " "
-	line := r.fitLine(fmt.Sprintf("%s%s %-9s %s %6s%s", prefix, iconPlain, label, version, elapsed, info))
+	iconColumn := iconPlain
+	if !r.UseUnicode {
+		// ASCII icons such as "ok" and "dr" occupy two cells.
+		iconColumn = runewidth.FillRight(iconPlain, 2)
+	}
+	line := r.fitLine(fmt.Sprintf("%s%s %-9s %s %6s%s", prefix, iconColumn, label, version, elapsed, info))
 	// Color only an intact icon. The ASCII pending icon is also the first
 	// character of the ellipsis when truncation falls just before it.
 	if r.UseColor && strings.HasPrefix(strings.TrimSuffix(line, r.ellipsis()), prefix+iconPlain) {
@@ -327,13 +338,7 @@ func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
 	return line
 }
 
-// displayStatus derives the one semantic status a row is presented as:
-// updated+dry-run renders as dry-run, skipped+manual-install as manual. Label,
-// icon, and color all key on this value so they cannot drift apart.
-func displayStatus(row Row) string {
-	if row.Status == agents.StatusUpdated && row.Reason == agents.ReasonDryRun {
-		return statusDryRun
-	}
+func displayStatus(row Row) agents.Status {
 	if row.Status == agents.StatusSkipped && row.Reason == agents.ReasonManualInstall {
 		return statusManual
 	}
@@ -341,11 +346,11 @@ func displayStatus(row Row) string {
 }
 
 // statusLabel maps a display status to the text shown in the status column.
-func statusLabel(status string) string {
+func statusLabel(status agents.Status) string {
 	if status == agents.StatusUnchanged {
 		return "same"
 	}
-	return status
+	return string(status)
 }
 
 func fmtElapsed(d time.Duration) string {
@@ -415,7 +420,7 @@ func (r *Renderer) fitLine(line string) string {
 
 // statusIcon picks the icon glyph for a display status; start feeds the
 // updating spinner's animation phase.
-func statusIcon(status string, start time.Time, unicode bool) string {
+func statusIcon(status agents.Status, start time.Time, unicode bool) string {
 	switch status {
 	case agents.StatusPending:
 		if unicode {
@@ -449,7 +454,7 @@ func statusIcon(status string, start time.Time, unicode bool) string {
 			return "○"
 		}
 		return "o"
-	case statusDryRun:
+	case agents.StatusDryRun:
 		if unicode {
 			return "≈"
 		}
@@ -459,7 +464,7 @@ func statusIcon(status string, start time.Time, unicode bool) string {
 	}
 }
 
-func colorize(text, status string) string {
+func colorize(text string, status agents.Status) string {
 	code := ""
 	switch status {
 	case agents.StatusPending:
@@ -476,7 +481,7 @@ func colorize(text, status string) string {
 		code = "33"
 	case statusManual:
 		code = "33"
-	case statusDryRun:
+	case agents.StatusDryRun:
 		code = "35"
 	}
 	if code == "" {

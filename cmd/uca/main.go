@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
 	"github.com/chhoumann/uca/internal/vercache"
 )
@@ -43,14 +44,14 @@ type options struct {
 
 type result struct {
 	Agent     agents.Agent
-	Status    string
+	Status    agents.Status
 	Reason    string
 	Before    string
 	After     string
 	Duration  time.Duration
 	Log       string
 	UpdateCmd string
-	Method    string
+	Method    agents.Kind
 	Explain   string
 }
 
@@ -118,7 +119,7 @@ func main() {
 	// goroutines all walk the managers in the same order and the once-guarded
 	// lazy loaders end up executing one after another - detection takes the
 	// serial sum of all manager probes instead of the slowest single one.
-	env.Prewarm(prewarmNeeds(selected))
+	env.Prewarm(agentspec.Needs(selected))
 	// Start the "latest version" lookups now so the network round-trip overlaps
 	// detection instead of following it. Every mode consumes them: dry-run/check
 	// and the live UI display them, and the update path uses them to skip

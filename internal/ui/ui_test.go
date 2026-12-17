@@ -26,7 +26,7 @@ func TestFormatRowUpdatingShowsTargetVersion(t *testing.T) {
 
 func TestRecolorIconDoesNotCorruptName(t *testing.T) {
 	// droid in dry-run: ASCII icon is "dr", which also starts the name "droid".
-	row := Row{Name: "droid", Status: agents.StatusUpdated, Reason: agents.ReasonDryRun, Before: "1.0.0", After: "1.0.0"}
+	row := Row{Name: "droid", Status: agents.StatusDryRun, Before: "1.0.0", After: "1.0.0"}
 	r := &Renderer{Width: 200, UseColor: true, UseUnicode: false}
 	line := r.formatRow(row, len(row.Name), false)
 	if !strings.Contains(line, "droid \x1b[35mdr\x1b[0m") {
@@ -183,7 +183,7 @@ func TestFitLineCellWidth(t *testing.T) {
 
 func TestFormatRowColorsOnlyVisibleIcon(t *testing.T) {
 	r := Renderer{Width: 40, UseColor: true}
-	row := Row{Name: "測試", Status: agents.StatusUpdated, Reason: agents.ReasonDryRun}
+	row := Row{Name: "測試", Status: agents.StatusDryRun}
 	if got := r.formatRow(row, 6, false); !strings.HasPrefix(got, "測試   \x1b[35mdr\x1b[0m ") {
 		t.Errorf("icon misaligned after wide name: %q", got)
 	}
@@ -224,5 +224,21 @@ func TestFitLineSanitizesControlCharsAndANSI(t *testing.T) {
 		if w := runewidth.StringWidth(out); w != width {
 			t.Errorf("width=%d: got cell width %d (%q)", width, w, out)
 		}
+	}
+}
+
+func TestDryRunDashboardLayout(t *testing.T) {
+	rows := []Row{
+		{Name: "one", Visible: true, Status: agents.StatusUnchanged, Before: "1.0.0"},
+		{Name: "two", Visible: true, Status: agents.StatusDryRun, Before: "1.0.0"},
+	}
+	r := Renderer{Width: 80, DryRun: true}
+	lines := strings.Split(r.RenderFrame(rows, 3, time.Now(), false, 2, 2), "\n")
+	if strings.Index(lines[2], "1.0.0") != strings.Index(lines[3], "1.0.0") {
+		t.Errorf("ASCII preview columns misaligned: %q", lines)
+	}
+	r.Width = 24
+	if got := r.RenderFrame(rows, 3, time.Now(), false, 2, 2); !strings.Contains(got, "dry-run:1") {
+		t.Errorf("narrow header lost planned count: %q", got)
 	}
 }

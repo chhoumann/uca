@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/runner"
 	"github.com/chhoumann/uca/internal/version"
 )
@@ -38,9 +39,10 @@ type nodeManager struct {
 // latest-version CLI query - in resolution order. Adding a manager is one row
 // here instead of a switch per operation. The probed binary is the kind itself.
 var nodeManagerDefs = []struct {
-	kind        string
+	kind        agents.Kind
 	binDir      func(*Env) string
 	packages    func(*Env) map[string]bool
+	modulesDir  func(*Env) string
 	latestArgs  func(pkg, spec string) []string
 	parseLatest func(out string) string
 }{
@@ -48,6 +50,12 @@ var nodeManagerDefs = []struct {
 		kind:     agents.KindNpm,
 		binDir:   (*Env).loadNpmBin,
 		packages: (*Env).loadNpmPkgs,
+		modulesDir: func(e *Env) string {
+			if prefix := e.npmPrefix(); prefix != "" {
+				return globalNodeModulesDir(prefix)
+			}
+			return ""
+		},
 		latestArgs: func(pkg, spec string) []string {
 			return []string{"npm", "view", pkg + "@" + versionSpec(spec), "version"}
 		},
@@ -72,9 +80,10 @@ var nodeManagerDefs = []struct {
 		parseLatest: version.ParseLatest,
 	},
 	{
-		kind:     agents.KindBun,
-		binDir:   (*Env).loadBunBin,
-		packages: (*Env).loadBunPkgs,
+		kind:       agents.KindBun,
+		binDir:     (*Env).loadBunBin,
+		packages:   (*Env).loadBunPkgs,
+		modulesDir: func(e *Env) string { return bunGlobalNodeModulesDir(e.nodeBinDir(agents.KindBun)) },
 		// `bun info` needs `-g` to work outside of a JS project.
 		latestArgs: func(pkg, spec string) []string {
 			return []string{"bun", "info", "-g", pkg + "@" + versionSpec(spec), "version", "--json"}
@@ -135,7 +144,7 @@ type Env struct {
 	hasPython bool
 	codeCmd   string
 
-	node map[string]*nodeManager // keyed by kind, see nodeManagerDefs
+	node map[agents.Kind]*nodeManager // keyed by kind, see nodeManagerDefs
 
 	npmPrefix    func() string
 	uvTools      func() map[string]bool
@@ -163,7 +172,7 @@ func New(ctx context.Context) *Env {
 		hasUv:        hasBinary("uv"),
 		hasPython:    hasBinary("python3"),
 		codeCmd:      detectCodeCmd(),
-		node:         make(map[string]*nodeManager, len(nodeManagerDefs)),
+		node:         make(map[agents.Kind]*nodeManager, len(nodeManagerDefs)),
 		binPathCache: map[string]string{},
 		helpChecks:   map[string]bool{},
 		latestCache:  map[string]string{},
@@ -174,7 +183,7 @@ func New(ctx context.Context) *Env {
 	e.brewFormulae = sync.OnceValue(e.loadBrewFormulae)
 	e.pipPkgs = sync.OnceValue(e.loadPipPkgs)
 	for _, def := range nodeManagerDefs {
-		if !hasBinary(def.kind) {
+		if !hasBinary(string(def.kind)) {
 			continue
 		}
 		e.node[def.kind] = &nodeManager{
@@ -185,20 +194,10 @@ func New(ctx context.Context) *Env {
 	return e
 }
 
-// PrewarmNeeds selects which detection loaders Prewarm should kick off, so
-// callers only pay for manager probes their agents can actually consult.
-type PrewarmNeeds struct {
-	Node   bool // npm/pnpm/yarn/bun bin dirs and global package lists
-	Brew   bool
-	Pip    bool
-	Uv     bool
-	VSCode bool
-}
-
 // Prewarm kicks off the requested detection loaders concurrently so later
 // lookups are already populated (the lazy loaders dedupe with on-demand
 // callers).
-func (e *Env) Prewarm(needs PrewarmNeeds) {
+func (e *Env) Prewarm(needs agentspec.PrewarmNeeds) {
 	if needs.Node {
 		for _, m := range e.node {
 			go m.binDir()
@@ -274,7 +273,7 @@ func (e *Env) binaryPath(name string) string {
 }
 
 // HasNodeManager reports whether the given node manager kind is installed.
-func (e *Env) HasNodeManager(kind string) bool {
+func (e *Env) HasNodeManager(kind agents.Kind) bool {
 	return e.node[kind] != nil
 }
 
@@ -284,14 +283,14 @@ func (e *Env) HasAnyNodeManager() bool {
 	return len(e.node) > 0
 }
 
-func (e *Env) nodeBinDir(kind string) string {
+func (e *Env) nodeBinDir(kind agents.Kind) string {
 	if m := e.node[kind]; m != nil {
 		return m.binDir()
 	}
 	return ""
 }
 
-func (e *Env) nodeManagerHasPackage(kind, pkg string) bool {
+func (e *Env) nodeManagerHasPackage(kind agents.Kind, pkg string) bool {
 	if m := e.node[kind]; m != nil {
 		return m.pkgs()[pkg]
 	}
@@ -302,7 +301,7 @@ func (e *Env) nodeManagerHasPackage(kind, pkg string) bool {
 // name. When several managers' bin dirs match (nested or symlinked layouts),
 // the longest bin dir path wins as the most specific; an exact tie or no match
 // returns "".
-func (e *Env) NodeManagerForBinary(name string) string {
+func (e *Env) NodeManagerForBinary(name string) agents.Kind {
 	binPath := e.binaryPath(name)
 	if binPath == "" {
 		return ""
@@ -331,7 +330,7 @@ func (e *Env) NodeManagerForBinary(name string) string {
 		})
 	}
 	wg.Wait()
-	matches := []string{}
+	matches := []agents.Kind{}
 	for i, def := range nodeManagerDefs {
 		dir := dirs[i]
 		if dir == "" {
@@ -345,7 +344,7 @@ func (e *Env) NodeManagerForBinary(name string) string {
 		return matches[0]
 	}
 	if len(matches) > 1 {
-		bestKind := ""
+		var bestKind agents.Kind
 		bestLen := -1
 		tie := false
 		for _, kind := range matches {
@@ -382,13 +381,13 @@ func binDirMatches(dir, binDir, resolvedBinDir string) bool {
 }
 
 // NodeBinHasBinary reports whether the manager's global bin dir contains name.
-func (e *Env) NodeBinHasBinary(kind, name string) bool {
+func (e *Env) NodeBinHasBinary(kind agents.Kind, name string) bool {
 	return binDirHasBinary(e.nodeBinDir(kind), name)
 }
 
 // NodeManagerForPackage returns the unique node manager whose global package list
 // contains pkg, or "" when absent or ambiguous.
-func (e *Env) NodeManagerForPackage(pkg string) string {
+func (e *Env) NodeManagerForPackage(pkg string) agents.Kind {
 	if pkg == "" {
 		return ""
 	}
@@ -403,7 +402,7 @@ func (e *Env) NodeManagerForPackage(pkg string) string {
 		})
 	}
 	wg.Wait()
-	matches := []string{}
+	matches := []agents.Kind{}
 	for i, def := range nodeManagerDefs {
 		if found[i] {
 			matches = append(matches, def.kind)
@@ -840,7 +839,7 @@ func (e *Env) PeekLatest(pkg, spec string) string {
 
 // NodeLatestVersion resolves a node package spec, memoized independently of the
 // manager kind. Only successful results are cached.
-func (e *Env) NodeLatestVersion(ctx context.Context, kind, pkg, spec string) string {
+func (e *Env) NodeLatestVersion(ctx context.Context, kind agents.Kind, pkg, spec string) string {
 	pkg = strings.TrimSpace(pkg)
 	if pkg == "" {
 		return ""
@@ -864,7 +863,7 @@ func (e *Env) NodeLatestVersion(ctx context.Context, kind, pkg, spec string) str
 	return v
 }
 
-func queryNodeLatestVersion(ctx context.Context, kind, pkg, spec string) string {
+func queryNodeLatestVersion(ctx context.Context, kind agents.Kind, pkg, spec string) string {
 	for _, def := range nodeManagerDefs {
 		if def.kind != kind {
 			continue
@@ -876,20 +875,4 @@ func queryNodeLatestVersion(ctx context.Context, kind, pkg, spec string) string 
 		return def.parseLatest(out)
 	}
 	return ""
-}
-
-// LatestVersion returns the latest available version for an update method, or ""
-// when it is not cheaply/reliably knowable (native/pip/uv). Used by --check.
-// For vscode, pkg is the extension ID.
-func (e *Env) LatestVersion(ctx context.Context, method, pkg, spec string) string {
-	switch method {
-	case agents.KindNpm, agents.KindPnpm, agents.KindYarn, agents.KindBun:
-		return e.NodeLatestVersion(ctx, method, pkg, spec)
-	case agents.KindBrew:
-		return e.brewLatest(ctx, pkg)
-	case agents.KindVSCode:
-		return e.VSCodeMarketplaceLatest(ctx, pkg)
-	default:
-		return ""
-	}
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
 )
 
@@ -103,35 +104,6 @@ func parseList(raw string) map[string]bool {
 	return items
 }
 
-// prewarmNeeds computes which detection loaders the selected agents can consult,
-// so Prewarm only spawns manager probes that resolution might actually read
-// (e.g. `--only claude` needs no package-manager probes at all).
-func prewarmNeeds(selected []agents.Agent) detect.PrewarmNeeds {
-	var needs detect.PrewarmNeeds
-	for _, agent := range selected {
-		// getVersion falls back to the VS Code extension version whenever an
-		// extension ID is present, independent of the chosen strategy.
-		if agent.ExtensionID != "" {
-			needs.VSCode = true
-		}
-		for _, strat := range agent.Strategies {
-			switch strat.Kind {
-			case agents.KindNpm, agents.KindPnpm, agents.KindYarn, agents.KindBun:
-				needs.Node = true
-			case agents.KindBrew:
-				needs.Brew = true
-			case agents.KindPip:
-				needs.Pip = true
-			case agents.KindUv:
-				needs.Uv = true
-			case agents.KindVSCode:
-				needs.VSCode = true
-			}
-		}
-	}
-	return needs
-}
-
 // nodePackages returns the distinct node package specs the selected agents
 // reference, in selection order.
 func nodePackages(selected []agents.Agent) []detect.PackageQuery {
@@ -140,7 +112,7 @@ func nodePackages(selected []agents.Agent) []detect.PackageQuery {
 	for _, agent := range selected {
 		for _, strat := range agent.Strategies {
 			pkg := strings.TrimSpace(strat.Package)
-			if !agents.IsNodeKind(strat.Kind) || pkg == "" {
+			if !agentspec.IsNodeKind(strat.Kind) || pkg == "" {
 				continue
 			}
 			spec := strings.TrimSpace(strat.Version)
@@ -172,7 +144,6 @@ func extensionIDs(selected []agents.Agent) []string {
 		}
 	}
 	for _, agent := range selected {
-		add(agent.ExtensionID)
 		for _, strat := range agent.Strategies {
 			if strat.Kind == agents.KindVSCode {
 				add(strat.ExtensionID)

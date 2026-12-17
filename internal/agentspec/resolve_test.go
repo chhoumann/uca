@@ -12,10 +12,10 @@ import (
 // Resolve can be unit-tested without touching PATH or running commands.
 type fakeEnv struct {
 	bins      map[string]bool
-	nodeMgrs  map[string]bool
-	mgrForBin map[string]string
+	nodeMgrs  map[agents.Kind]bool
+	mgrForBin map[string]agents.Kind
 	pkgForBin map[string]string
-	mgrForPkg map[string]string
+	mgrForPkg map[string]agents.Kind
 	binInMgr  map[string]bool // key: kind+"|"+name
 	brew      bool
 	brewSet   map[string]bool
@@ -28,20 +28,20 @@ type fakeEnv struct {
 	help      map[string]bool // key: binary+"|"+contains
 }
 
-func (f fakeEnv) NodePackageForBinary(n string) string  { return f.pkgForBin[n] }
-func (f fakeEnv) HasBinary(n string) bool               { return f.bins[n] }
-func (f fakeEnv) HasNodeManager(k string) bool          { return f.nodeMgrs[k] }
-func (f fakeEnv) NodeManagerForBinary(n string) string  { return f.mgrForBin[n] }
-func (f fakeEnv) NodeBinHasBinary(k, n string) bool     { return f.binInMgr[k+"|"+n] }
-func (f fakeEnv) NodeManagerForPackage(p string) string { return f.mgrForPkg[p] }
-func (f fakeEnv) HasBrew() bool                         { return f.brew }
-func (f fakeEnv) BrewHas(x string) bool                 { return f.brewSet[x] }
-func (f fakeEnv) HasPython() bool                       { return f.python }
-func (f fakeEnv) PipHas(x string) bool                  { return f.pipSet[x] }
-func (f fakeEnv) HasUv() bool                           { return f.uv }
-func (f fakeEnv) UvHas(x string) bool                   { return f.uvSet[x] }
-func (f fakeEnv) CodeCmd() string                       { return f.code }
-func (f fakeEnv) VscodeHas(x string) bool               { return f.vscodeSet[x] }
+func (f fakeEnv) NodePackageForBinary(n string) string          { return f.pkgForBin[n] }
+func (f fakeEnv) HasBinary(n string) bool                       { return f.bins[n] }
+func (f fakeEnv) HasNodeManager(k agents.Kind) bool             { return f.nodeMgrs[k] }
+func (f fakeEnv) NodeManagerForBinary(n string) agents.Kind     { return f.mgrForBin[n] }
+func (f fakeEnv) NodeBinHasBinary(k agents.Kind, n string) bool { return f.binInMgr[string(k)+"|"+n] }
+func (f fakeEnv) NodeManagerForPackage(p string) agents.Kind    { return f.mgrForPkg[p] }
+func (f fakeEnv) HasBrew() bool                                 { return f.brew }
+func (f fakeEnv) BrewHas(x string) bool                         { return f.brewSet[x] }
+func (f fakeEnv) HasPython() bool                               { return f.python }
+func (f fakeEnv) PipHas(x string) bool                          { return f.pipSet[x] }
+func (f fakeEnv) HasUv() bool                                   { return f.uv }
+func (f fakeEnv) UvHas(x string) bool                           { return f.uvSet[x] }
+func (f fakeEnv) CodeCmd() string                               { return f.code }
+func (f fakeEnv) VscodeHas(x string) bool                       { return f.vscodeSet[x] }
 func (f fakeEnv) HelpMatches(b, c string) bool {
 	if c == "" {
 		return true
@@ -228,8 +228,8 @@ func TestResolveManualInstall(t *testing.T) {
 func TestResolveNodeByPackageList(t *testing.T) {
 	// installed via a node manager's global package list (not bin dir).
 	env := fakeEnv{
-		nodeMgrs:  map[string]bool{agents.KindNpm: true, agents.KindPnpm: true, agents.KindYarn: true, agents.KindBun: true},
-		mgrForPkg: map[string]string{"@openai/codex": agents.KindNpm},
+		nodeMgrs:  map[agents.Kind]bool{agents.KindNpm: true, agents.KindPnpm: true, agents.KindYarn: true, agents.KindBun: true},
+		mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindNpm},
 		bins:      map[string]bool{"codex": true},
 	}
 	r := Resolve(agentByName(t, "codex"), env)
@@ -253,7 +253,7 @@ func TestResolveNodeBinDirFallbackKeepsPin(t *testing.T) {
 		Strategies: []agents.UpdateStrategy{{Kind: agents.KindNpm, Package: "pkg-one", Version: "1.2.3"}},
 	}
 	env := fakeEnv{
-		nodeMgrs: map[string]bool{agents.KindNpm: true},
+		nodeMgrs: map[agents.Kind]bool{agents.KindNpm: true},
 		bins:     map[string]bool{"one": true},
 		binInMgr: map[string]bool{"npm|one": true},
 	}
@@ -277,8 +277,8 @@ func TestResolveOpenCodePreservesPackageOwner(t *testing.T) {
 		t.Run(tt.name+"/"+tt.owner, func(t *testing.T) {
 			env := fakeEnv{
 				bins:      map[string]bool{tt.name: true},
-				nodeMgrs:  map[string]bool{agents.KindBun: true},
-				mgrForBin: map[string]string{tt.name: agents.KindBun},
+				nodeMgrs:  map[agents.Kind]bool{agents.KindBun: true},
+				mgrForBin: map[string]agents.Kind{tt.name: agents.KindBun},
 				pkgForBin: map[string]string{tt.name: tt.owner},
 			}
 			got := Resolve(agentByName(t, tt.name), env)
@@ -293,7 +293,7 @@ func TestResolveOpenCodePreservesPackageOwner(t *testing.T) {
 }
 
 func TestResolveOpenCodeFindsAlternativePackageWithoutBinary(t *testing.T) {
-	env := fakeEnv{nodeMgrs: map[string]bool{agents.KindNpm: true}, mgrForPkg: map[string]string{"@opencode/cli": agents.KindNpm}}
+	env := fakeEnv{nodeMgrs: map[agents.Kind]bool{agents.KindNpm: true}, mgrForPkg: map[string]agents.Kind{"@opencode/cli": agents.KindNpm}}
 	got := Resolve(agentByName(t, "opencode"), env)
 	if got.Pkg != "@opencode/cli" {
 		t.Fatalf("resolved = %#v", got)
