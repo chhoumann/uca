@@ -172,7 +172,7 @@ pi: skipped (missing)
 
 x droid failed: permission
   cause    Error: EACCES: permission denied, open droid
-  hint     make the install directory writable by your user, or reinstall the agent without sudo
+  hint     make the install directory writable, or reinstall without sudo
   command  droid update
   details  uca -v --only droid
 

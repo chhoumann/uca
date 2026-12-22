@@ -36,7 +36,7 @@ If an update fails, the others carry on. You get the line that names the problem
 ```
 ✗ droid failed: permission
   cause    Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/droid'
-  hint     make the install directory writable by your user, or reinstall the agent without sudo
+  hint     make the install directory writable, or reinstall without sudo
   command  npm install -g droid@latest
   details  uca -v --only droid
 ```

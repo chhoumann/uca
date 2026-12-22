@@ -96,7 +96,7 @@ func classifyUpdateFailure(updateCmd []string, output string) (string, string) {
 		return agents.ReasonNpmNotEmpty, "npm rename failed; remove the leftover temp directory under the global npm prefix, then retry"
 	}
 	if strings.Contains(lower, "eacces") || strings.Contains(lower, "eperm") || strings.Contains(lower, "permission denied") {
-		return "permission", "make the install directory writable by your user, or reinstall the agent without sudo"
+		return "permission", "make the install directory writable, or reinstall without sudo"
 	}
 	if strings.Contains(lower, "etimedout") ||
 		strings.Contains(lower, "timed out") ||
