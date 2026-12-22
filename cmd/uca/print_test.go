@@ -98,6 +98,7 @@ func TestFormatResult(t *testing.T) {
 		{result{Status: agents.StatusFailed, Reason: "exit 3", Before: "1.0.0", After: "1.0.0", Duration: time.Second}, "amp: failed (exit 3) 1.0.0 (1.0s)"},
 		{result{Status: agents.StatusSkipped, Reason: agents.ReasonMissing}, "amp: skipped (missing)"},
 		{result{Status: agents.StatusUpdated, Before: "1.0.0", Duration: time.Second}, "amp: unknown 1.0.0 -> unknown (1.0s)"},
+		{result{Status: agents.StatusUpdated, Duration: time.Second}, "amp: updated version unknown (1.0s)"},
 	} {
 		tc.res.Agent = agent
 		if got := formatResult(tc.res); got != tc.want {

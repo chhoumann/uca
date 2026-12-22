@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/vercache"
@@ -225,6 +226,54 @@ func TestRunAllWithEventsCanceledKeepsPerAgentResults(t *testing.T) {
 		if res.Status != agents.StatusSkipped {
 			t.Fatalf("%s status = %q, want skipped", res.Agent.Name, res.Status)
 		}
+	}
+}
+
+// A dry run gives up on slow detection after a while. That is not an interrupt,
+// and JSON must keep saying what detection found.
+func TestSlowDryRunIsNotCanceled(t *testing.T) {
+	list := append(nodeTestAgents(), agents.Agent{Name: "gone", Binary: "gone", Strategies: nodeTestAgents()[0].Strategies})
+	for _, tc := range []struct {
+		name      string
+		interrupt bool
+		want      []string
+	}{
+		{"out of time", false, []string{agents.ReasonManualInstall, agents.ReasonManualInstall, agents.ReasonMissing}},
+		{"interrupted", true, []string{agents.ReasonCanceled, agents.ReasonCanceled, agents.ReasonCanceled}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := nodeIntegrationEnv(t, map[string]string{
+				"npm": "#!/bin/sh\n/bin/sleep 0.3\n",
+				"one": "#!/bin/sh\necho 1.0.0\n",
+				"two": "#!/bin/sh\necho 1.0.0\n",
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			if tc.interrupt {
+				ctx, cancel = context.WithCancel(t.Context())
+				time.AfterFunc(50*time.Millisecond, cancel)
+			}
+			var got []string
+			for _, res := range runAllWithEvents(ctx, list, env, options{DryRun: true}, nil) {
+				got = append(got, res.Reason)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("reasons = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCheckInterruptedLookupIsNotMissing(t *testing.T) {
+	env := nodeIntegrationEnv(t, map[string]string{
+		"npm": "#!/bin/sh\n/bin/sleep 0.3\n",
+		"one": "#!/bin/sh\necho 1.0.0\n",
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	res := runCheck(ctx, nodeTestAgents()[:1], env)[0]
+	if res.State != checkUnknown || res.Reason != agents.ReasonCanceled {
+		t.Fatalf("state %q, reason %q, want unknown and canceled", res.State, res.Reason)
 	}
 }
 

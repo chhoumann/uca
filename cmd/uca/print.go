@@ -104,7 +104,7 @@ func dryRunPlanLines(results []result) []string {
 
 // formatResult renders one agent as "name: status versions (time)".
 func formatResult(res result) string {
-	line := res.Agent.Name + ": " + string(outcome(res))
+	line := res.Agent.Name + ": " + ui.Label(outcome(res))
 	switch res.Status {
 	case agents.StatusDryRun:
 		return fmt.Sprintf("%s: %s", res.Agent.Name, res.UpdateCmd)
@@ -122,10 +122,15 @@ func formatResult(res result) string {
 }
 
 // versionChange renders "before -> after", or one version when nothing moved.
+// Versions are whatever an agent printed, so they are cleaned like table cells.
 func versionChange(before, after string) string {
 	from, to := version.Change(before, after)
-	if from == to {
-		return safeVersion(from)
+	from, to = ui.SingleLine(from), ui.SingleLine(to)
+	switch {
+	case from == "" && to == "":
+		return noVersion
+	case from == to:
+		return from
 	}
 	return safeVersion(from) + " -> " + safeVersion(to)
 }
@@ -211,7 +216,7 @@ func printSummary(results []result, unknown []string) {
 		case agents.StatusDryRun:
 			planned = append(planned, res.Agent.Name)
 		case agents.StatusUpdated:
-			if outcome(res) == ui.StatusUnknown {
+			if outcome(res) == ui.StatusUnreadable {
 				unreadable = append(unreadable, res.Agent.Name)
 			} else {
 				updated = append(updated, res.Agent.Name)

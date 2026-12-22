@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -79,8 +80,8 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 				res.State = checkMissing
 				res.Reason = resolved.Reason
 				switch {
-				case ctx.Err() != nil:
-					// Detection was cut short, so its verdict means nothing.
+				case errors.Is(ctx.Err(), context.Canceled):
+					// The user interrupted detection, so its verdict means nothing.
 					res.State = checkUnknown
 					res.Reason = agents.ReasonCanceled
 				case res.Reason == "":
@@ -92,7 +93,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			res.Latest = resolved.Latest(checkCtx, env)
 			res.Current = <-current
 			res.State = compareVersions(res.Current, res.Latest)
-			if res.State == checkUnknown && ctx.Err() != nil {
+			if res.State == checkUnknown && errors.Is(ctx.Err(), context.Canceled) {
 				res.Reason = agents.ReasonCanceled
 			}
 			results[i] = res
@@ -124,7 +125,7 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			detail = fmt.Sprintf("outdated (%s)", versionChange(res.Current, res.Latest))
 			outdated = append(outdated, res.Agent.Name)
 		case checkUpToDate:
-			detail = fmt.Sprintf("up-to-date (%s)", safeVersion(version.Short(res.Current)))
+			detail = fmt.Sprintf("up-to-date (%s)", versionChange(res.Current, res.Current))
 			upToDate = append(upToDate, res.Agent.Name)
 		case checkMissing:
 			detail = res.Reason
@@ -133,7 +134,7 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			}
 			missing = append(missing, res.Agent.Name)
 		default: // unknown
-			detail = fmt.Sprintf("unknown (%s)", safeVersion(version.Short(res.Current)))
+			detail = fmt.Sprintf("unknown (%s)", versionChange(res.Current, res.Current))
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Quiet {

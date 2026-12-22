@@ -7,13 +7,9 @@
 
 `uca` updates every coding-agent CLI on your machine with one command. It finds what you have installed, runs each agent's own update method in parallel, and shows which versions changed.
 
-```bash
-brew install chhoumann/tap/uca
-```
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
-  <img src="assets/demo-light.svg" width="100%" alt="Two terminals. uca --check lists seven outdated agents with their current and latest versions. uca then updates all seven at the same time in 3.6 seconds.">
+  <img src="assets/demo-light.svg" width="100%" alt="Two terminals. uca --check lists seven outdated agents with their current and latest versions. uca then updates all seven at the same time in 4.5 seconds.">
 </picture>
 
 ## Install
@@ -42,7 +38,7 @@ If an update fails, the others carry on. You get the line that names the problem
   cause    Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/droid'
   hint     make the install directory writable by your user, or reinstall the agent without sudo
   command  npm install -g droid@latest
-  log      uca -v --only droid
+  details  uca -v --only droid
 ```
 
 ## How it works
@@ -72,7 +68,7 @@ Where a package is listed, `uca` updates it with whichever of npm, pnpm, yarn, o
 | `gemini` | package `@google/gemini-cli` |
 | `grok` | package `@xai-official/grok`, or `grok update` |
 | `muse` | the Muse launcher's own updater |
-| `omp` | `omp update` |
+| `omp` | `omp update`, Homebrew `omp`, or bun `@oh-my-pi/pi-coding-agent` |
 | `opencode` | package `opencode-ai` or `@opencode/cli` |
 | `opencode2` | package `@opencode/cli`, or the beta channel of `@opencode-ai/cli` |
 | `pi` | package `@earendil-works/pi-coding-agent` |
@@ -82,6 +78,7 @@ Where a package is listed, `uca` updates it with whichever of npm, pnpm, yarn, o
 
 <details>
 <summary><b>Add your own agent</b></summary>
+<br>
 
 Put this in `uca/config.json` in your config directory (`~/.config` on Linux, `~/Library/Application Support` on macOS):
 
@@ -116,6 +113,7 @@ An agent with the same name as a built-in one replaces it.
 
 <details>
 <summary><b>Options</b></summary>
+<br>
 
 ```
 Preview
@@ -147,6 +145,7 @@ Output
 
 <details>
 <summary><b>Environment variables</b></summary>
+<br>
 
 Options on the command line win over these.
 
@@ -162,6 +161,7 @@ Options on the command line win over these.
 
 <details>
 <summary><b>Exit codes, JSON, and pipes</b></summary>
+<br>
 
 | Code | Meaning |
 | --- | --- |

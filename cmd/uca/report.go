@@ -62,14 +62,14 @@ func (r report) update(results []result, elapsed time.Duration) {
 	r.summary(counts, []tally{
 		{agents.StatusUpdated, "updated", ui.Green},
 		{agents.StatusDryRun, "planned", ui.Magenta},
-		{ui.StatusUnknown, "unknown", ""},
+		{ui.StatusUnreadable, "unknown", ""},
 		{agents.StatusUnchanged, "unchanged", ""},
 		{agents.StatusFailed, "failed", ui.Red},
-		{ui.StatusCanceled, "canceled", ui.Red},
+		{ui.StatusCanceled, "canceled", ""},
 		{ui.StatusManual, "manual", ""},
 	}, suffix)
-	if counts[ui.StatusUnknown] > 0 {
-		r.labeled("unknown:", "the update ran, but the agent no longer reports a version")
+	if counts[ui.StatusUnreadable] > 0 && !r.interrupted {
+		r.labeled("", "unknown:", "the update ran, but the agent no longer reports a version")
 	}
 	r.footer(missing)
 }
@@ -94,6 +94,8 @@ func (r report) check(results []checkResult) {
 			missing = append(missing, res.Agent.Name)
 		case res.State == checkOutdated:
 			row.After = res.Latest
+		case res.Current == "":
+			row.Before = noVersion
 		}
 		if row.Visible {
 			counts[row.Status]++
@@ -113,11 +115,11 @@ func (r report) check(results []checkResult) {
 		{ui.StatusOutdated, "outdated", ui.Magenta},
 		{ui.StatusUpToDate, "up-to-date", ""},
 		{ui.StatusUnknown, "unknown", ""},
-		{ui.StatusCanceled, "canceled", ui.Red},
+		{ui.StatusCanceled, "canceled", ""},
 		{ui.StatusManual, "manual", ""},
 	}, "")
-	if counts[ui.StatusUnknown] > 0 {
-		r.labeled("unknown:", "latest version not available; uca still runs the updater")
+	if counts[ui.StatusUnknown] > 0 && !r.interrupted {
+		r.labeled("", "unknown:", "latest version not available; uca still runs the updater")
 	}
 	r.footer(missing)
 }
@@ -254,7 +256,7 @@ func (r report) failures(results []result) {
 		}
 		fmt.Fprintf(r.out, "  %-7s  %s\n", "command", res.FailedCmd)
 		if !r.opts.Verbose {
-			fmt.Fprintf(r.out, "  %-7s  uca -v --only %s\n", "log", quoteArg(res.Agent.Name))
+			fmt.Fprintf(r.out, "  %-7s  uca -v --only %s\n", "details", quoteArg(res.Agent.Name))
 		}
 		fmt.Fprintln(r.out)
 	}
@@ -286,15 +288,15 @@ func (r report) summary(counts map[agents.Status]int, order []tally, suffix stri
 
 func (r report) footer(missing []string) {
 	if len(missing) > 0 {
-		r.labeled("not installed:", strings.Join(missing, ", "))
+		r.labeled(ui.Quiet, "not installed:", strings.Join(missing, ", "))
 	}
 	if len(r.unknown) > 0 {
-		r.labeled("unknown agents:", strings.Join(r.unknown, ", ")+" (uca --help lists valid names)")
+		r.labeled("", "unknown agents:", strings.Join(r.unknown, ", ")+" (uca --help lists valid names)")
 	}
 }
 
-func (r report) labeled(label, text string) {
+func (r report) labeled(color, label, text string) {
 	for line := range strings.SplitSeq(label+" "+ui.Wrap(text, len(label)+1, r.width), "\n") {
-		fmt.Fprintln(r.out, r.style.Paint(ui.Quiet, line))
+		fmt.Fprintln(r.out, r.style.Paint(color, line))
 	}
 }

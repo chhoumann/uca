@@ -28,6 +28,8 @@ const (
 	StatusOutdated agents.Status = "outdated"
 	StatusUpToDate agents.Status = "up-to-date"
 	StatusUnknown  agents.Status = "unknown"
+	// StatusUnreadable is an update after which the agent reports no version.
+	StatusUnreadable agents.Status = "unreadable"
 )
 
 // SGR codes. Yellow washes out on white, blue disappears on black, and bright
@@ -60,10 +62,11 @@ var looks = map[agents.Status]look{
 	agents.StatusFailed:    {"✗", "x", "failed", Red},
 	agents.StatusDryRun:    {"~", "~", "planned", Magenta},
 	StatusManual:           {"○", "o", "manual", ""},
-	StatusCanceled:         {"✗", "x", "canceled", Red},
+	StatusCanceled:         {"-", "-", "canceled", ""},
 	StatusOutdated:         {"↑", "^", "outdated", Magenta},
 	StatusUpToDate:         {"=", "=", "up-to-date", Quiet},
-	StatusUnknown:          {"?", "?", "unknown", ""},
+	StatusUnknown:          {"?", "?", "unknown", Quiet},
+	StatusUnreadable:       {"?", "?", "unknown", ""},
 }
 
 // Row is one agent's line in a table.
@@ -153,6 +156,9 @@ func (s Style) Paint(code, text string) string {
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
 }
 
+// Label returns the word shown for a status.
+func Label(status agents.Status) string { return looks[status].label }
+
 // Glyph returns the painted status glyph.
 func (s Style) Glyph(status agents.Status) string {
 	return s.Paint(looks[status].color, s.glyph(status))
@@ -199,7 +205,7 @@ type span struct{ text, code string }
 func (s Style) fit(spans []span, width int) string {
 	total := 0
 	for i := range spans {
-		spans[i].text = singleLine(spans[i].text)
+		spans[i].text = SingleLine(spans[i].text)
 		total += runewidth.StringWidth(spans[i].text)
 	}
 	tail := ""
@@ -236,9 +242,9 @@ func CleanText(s string) string {
 	}, s)
 }
 
-// singleLine is CleanText for a table cell: a newline or tab in agent output
+// SingleLine is CleanText for a table cell: a newline or tab in agent output
 // would break the cursor math.
-func singleLine(s string) string {
+func SingleLine(s string) string {
 	return strings.NewReplacer("\n", " ", "\t", " ").Replace(CleanText(s))
 }
 
@@ -254,6 +260,11 @@ func (s Style) Table(rows []Row, width int, now time.Time) []string {
 		if row.Visible && (row.Status == agents.StatusUpdating || row.Duration > 0) {
 			timeW = len("59.9s")
 		}
+	}
+
+	// On a narrow terminal the new version matters more than the time.
+	if width > 0 && 2+nameW+2+labelW+2+timeW+2+len("0.178.1 -> 0.179.0") > width {
+		timeW = 0
 	}
 
 	lines := make([]string, 0, len(rows))
@@ -353,7 +364,7 @@ func (s Style) spinner(elapsed time.Duration) string {
 func Wrap(text string, indent, width int) string {
 	var b strings.Builder
 	col := indent
-	for i, word := range strings.Fields(singleLine(text)) {
+	for i, word := range strings.Fields(SingleLine(text)) {
 		w := runewidth.StringWidth(word)
 		switch {
 		case i == 0:
@@ -410,7 +421,8 @@ func (r *Renderer) height() int {
 }
 
 // Frame builds one live frame: the table, then a status line that stays next to
-// the cursor.
+// the cursor. The table waits until every agent has been looked for, so rows
+// never appear between others or push them down.
 func (r *Renderer) Frame(rows []Row, start time.Time, detected int) []string {
 	now := time.Now()
 	width, height := r.LineWidth(), r.height()
@@ -432,7 +444,7 @@ func (r *Renderer) Frame(rows []Row, start time.Time, detected int) []string {
 	// the terminal would leave a copy of itself in scrollback on every redraw.
 	// The gap, the status line, and the cursor's own line need three rows, and
 	// "+N more" a fourth.
-	if visible == 0 || height > 0 && height < 4 {
+	if detected < len(rows) || visible == 0 || height > 0 && height < 4 {
 		return []string{status}
 	}
 	table := r.Table(rows, width, now)

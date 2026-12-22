@@ -90,7 +90,7 @@ func TestTableColorsOnlyTheVersionPartThatMoved(t *testing.T) {
 }
 
 func TestTableTruncationKeepsEscapesIntact(t *testing.T) {
-	row := Row{Name: "測試-agent", Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0", Duration: time.Second, Note: "note"}
+	row := Row{Name: "測試-agent", Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0", Note: "note"}
 	full := runewidth.StringWidth(table(utf8, 0, row)[0])
 	for width := 1; width <= full; width++ {
 		line := table(color, width, row)[0]
@@ -120,6 +120,16 @@ func TestTableSanitizesAgentOutput(t *testing.T) {
 	line := table(utf8, 0, Row{Name: "x\ty", Status: agents.StatusFailed, Before: "\x1b[32mbad\r\nversion\x1b[0m"})[0]
 	if strings.ContainsAny(line, "\x1b\t\r\n") {
 		t.Fatalf("control characters reached the terminal: %q", line)
+	}
+}
+
+func TestNarrowTableKeepsTheNewVersion(t *testing.T) {
+	row := Row{Name: "antigravity", Status: agents.StatusUpdated, Before: "0.178.1", After: "0.179.0", Duration: time.Second}
+	if got, want := table(utf8, 60, row)[0], "✓ antigravity  updated      1.0s  0.178.1 -> 0.179.0"; got != want {
+		t.Errorf("wide = %q, want %q", got, want)
+	}
+	if got, want := table(utf8, 47, row)[0], "✓ antigravity  updated     0.178.1 -> 0.179.0"; got != want {
+		t.Errorf("narrow = %q, want %q", got, want)
 	}
 }
 
@@ -228,6 +238,10 @@ func TestFrameStatusLine(t *testing.T) {
 	}
 	rows[0] = Row{Name: "a", Visible: true, Status: agents.StatusUpdated}
 	rows[1] = Row{Name: "b", Visible: true, Status: agents.StatusPending}
+	// A row found late would push the others around, so nothing shows yet.
+	if early := r.Frame(rows, time.Now(), 1); len(early) != 1 || !strings.Contains(early[0], "detecting 1/2") {
+		t.Fatalf("frame during detection = %q", early)
+	}
 	frame := r.Frame(rows, time.Now(), 2)
 	if len(frame) != 4 || !strings.Contains(frame[3], "1/2 done") {
 		t.Fatalf("frame = %q, want two rows, a gap, and 1/2 done", frame)

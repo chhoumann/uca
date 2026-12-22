@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -147,8 +148,10 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 				w.res.Status = agents.StatusSkipped
 				w.res.Reason = w.Reason
 				switch {
-				case ctx.Err() != nil:
-					// Detection was cut short, so its verdict means nothing.
+				case errors.Is(ctx.Err(), context.Canceled):
+					// The user interrupted detection, so its verdict means nothing.
+					// A dry run also gets here past its time budget: that verdict
+					// stands.
 					w.res.Reason = agents.ReasonCanceled
 				case w.res.Reason == "":
 					w.res.Reason = agents.ReasonMissing
@@ -403,25 +406,30 @@ func toUIEvent(ev updateEvent) ui.Event {
 		out.After = "latest"
 	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusManual:
 		out.Note = manualNote
-	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnknown:
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnreadable:
 		out.After = "unknown"
+	case out.Status == agents.StatusUpdated && out.Before == "" && out.After == "":
+		out.Before = noVersion
 	}
 	return out
 }
 
-const manualNote = "no supported updater found"
+const (
+	manualNote = "no supported updater found"
+	noVersion  = "version unknown"
+)
 
 // outcome is the status shown to people. It splits cases that JSON lumps
-// together, and does not call an update done when the agent can no longer say
-// which version it is.
+// together, and does not call an update done when the agent could say which
+// version it is before, but not after.
 func outcome(res result) agents.Status {
 	switch {
 	case res.Status == agents.StatusSkipped && res.Reason == agents.ReasonManualInstall:
 		return ui.StatusManual
 	case res.Reason == agents.ReasonCanceled:
 		return ui.StatusCanceled
-	case res.Status == agents.StatusUpdated && strings.TrimSpace(res.After) == "":
-		return ui.StatusUnknown
+	case res.Status == agents.StatusUpdated && res.Before != "" && res.After == "":
+		return ui.StatusUnreadable
 	}
 	return res.Status
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/runner"
 	"github.com/chhoumann/uca/internal/ui"
 	"github.com/mattn/go-runewidth"
 )
@@ -31,6 +32,8 @@ func TestFailureCause(t *testing.T) {
 		{"npm warning first", "npm warn cleanup Failed to remove some directories [\nnpm warn cleanup   Error: EPERM: operation not permitted\nnpm WARN old style failed\nnpm error Error: EACCES: permission denied, rename 'a'\n", "Error: EACCES: permission denied, rename 'a'"},
 		{"only warnings", "npm warn cleanup Failed to remove x\n", "npm warn cleanup Failed to remove x"},
 		{"colored progress", "10%\r99%\r\x1b[31mError: disk full\x1b[0m\n", "Error: disk full"},
+		{"words that look like errno codes", "Extracting: amp-2.0.tar.gz\nExecuting: install.sh\nError: disk full\n", "Error: disk full"},
+		{"errno code alone", "Extracting: x\nENOSPC: no space left on device, write\nbye\n", "ENOSPC: no space left on device, write"},
 		{"silent", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,6 +43,19 @@ func TestFailureCause(t *testing.T) {
 				t.Fatalf("cause = %q, want %q", res.Cause, tc.want)
 			}
 		})
+	}
+}
+
+func TestTimeoutCause(t *testing.T) {
+	for output, want := range map[string]string{
+		"Checking for updates\nDownloading\n":         "",
+		"Error: proxy refused connection\nretrying\n": "Error: proxy refused connection",
+	} {
+		var res result
+		setFailureResult(&res, runner.ExitCodeTimeout, []string{"amp", "update"}, output, time.Minute)
+		if res.Cause != want {
+			t.Errorf("cause after %q = %q, want %q", output, res.Cause, want)
+		}
 	}
 }
 
@@ -64,7 +80,7 @@ func TestReportSummarizesFailure(t *testing.T) {
   hint     make the install directory writable by your user, or reinstall the
            agent without sudo
   command  npm install -g droid@latest
-  log      uca -v --only droid
+  details  uca -v --only droid
 
 1 updated, 1 failed in 4.0s
 not installed: pi

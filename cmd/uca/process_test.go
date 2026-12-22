@@ -174,7 +174,7 @@ x droid failed: permission
   cause    Error: EACCES: permission denied, open droid
   hint     make the install directory writable by your user, or reinstall the agent without sudo
   command  droid update
-  log      uca -v --only droid
+  details  uca -v --only droid
 
 updated: claude
 unchanged: amp
@@ -209,6 +209,37 @@ func TestUnreadableVersionAfterUpdate(t *testing.T) {
 	code, out, _ := runUCA(t, "--only amp")
 	if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != "amp: unknown 1.0.0 -> unknown\nunknown: amp\n" {
 		t.Fatalf("exit %d, output %q", code, got)
+	}
+}
+
+// Whatever an agent prints as its version ends up in a pipe, so it has to be as
+// clean as everything else there.
+func TestPipedVersionsAreClean(t *testing.T) {
+	dir := fakeMachine(t)
+	writeExec(t, dir, "amp", "#!/bin/sh\ncase \"$1\" in --version) printf '\\033[32mloading\\rdev-build\\007\\033[0m\\n' ;; esac\n")
+	for args, want := range map[string]string{
+		"--only amp":         "amp: unchanged loading dev-build\nunchanged: amp\n",
+		"--check --only amp": "amp  unknown (loading dev-build)\nunknown: amp\n",
+	} {
+		if _, out, _ := runUCA(t, args); timeRe.ReplaceAllString(out, "") != want {
+			t.Errorf("uca %s = %q, want %q", args, out, want)
+		}
+	}
+}
+
+// versionCmd is optional in the config. Without it there never was a version to
+// lose, so the update is not reported as having broken anything.
+func TestAgentWithoutVersionCommand(t *testing.T) {
+	dir := fakeMachine(t)
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, []byte(`{"agents":[{"name":"mytool","binary":"mytool","strategies":[{"kind":"native","command":["mytool","update"]}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, dir, "mytool", "#!/bin/sh\n")
+	t.Setenv("UCA_CONFIG", config)
+	_, out, _ := runUCA(t, "--only mytool")
+	if got := timeRe.ReplaceAllString(out, ""); got != "mytool: updated version unknown\nupdated: mytool\n" {
+		t.Fatalf("output = %q", got)
 	}
 }
 

@@ -263,6 +263,9 @@ func TestTerminalInterruptRestoresCursor(t *testing.T) {
 			if s.hides != 1 || s.shows != 1 || s.cursorHidden {
 				t.Errorf("cursor hidden %d and shown %d times", s.hides, s.shows)
 			}
+			if s.sgrCodes["31"] {
+				t.Error("canceled agents are colored like failures")
+			}
 			if !strings.Contains(s.String(), "Interrupted: ") || strings.Contains(s.String(), "done") || strings.Contains(s.String(), "checking") || strings.Contains(s.String(), "unknown") {
 				t.Errorf("final screen still shows the live frame:\n%s", s)
 			}
@@ -277,6 +280,23 @@ func TestTerminalUnreadableVersionIsNotGreen(t *testing.T) {
 	s := runOnTerminal(t, "--only amp", 80, 24)
 	if !regexp.MustCompile(`(?m)^\? amp  unknown +\S+  1\.0\.0 -> unknown$`).MatchString(s.String()) || s.sgrCodes["32"] {
 		t.Fatalf("screen (green used: %v) =\n%s", s.sgrCodes["32"], s)
+	}
+	if !strings.Contains(s.String(), "the agent no longer reports a version") {
+		t.Errorf("no explanation for the unknown version:\n%s", s)
+	}
+}
+
+func TestTerminalAgentWithoutVersionCommand(t *testing.T) {
+	dir := fakeMachine(t)
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, []byte(`{"agents":[{"name":"mytool","binary":"mytool","strategies":[{"kind":"native","command":["mytool","update"]}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, dir, "mytool", "#!/bin/sh\n")
+	t.Setenv("UCA_CONFIG", config)
+	s := runOnTerminal(t, "--only mytool", 80, 24)
+	if !regexp.MustCompile(`(?m)^✓ mytool  updated +\S+  version unknown$`).MatchString(s.String()) || strings.Contains(s.String(), "no longer") {
+		t.Fatalf("screen =\n%s", s)
 	}
 }
 

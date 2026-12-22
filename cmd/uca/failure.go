@@ -21,6 +21,10 @@ func setFailureResult(res *result, exitCode int, updateCmd []string, output stri
 	res.Cause = failureCause(output)
 	switch exitCode {
 	case runner.ExitCodeTimeout:
+		// The last line before a timeout is progress, not the problem.
+		if !causeRe.MatchString(res.Cause) {
+			res.Cause = ""
+		}
 		res.Reason = "timeout"
 		if timeout > 0 {
 			res.Hint = fmt.Sprintf("command timed out after %s; rerun with --timeout 0 or increase it", timeout.Round(time.Second))
@@ -42,7 +46,7 @@ func setFailureResult(res *result, exitCode int, updateCmd []string, output stri
 var (
 	npmErrorPrefixRe = regexp.MustCompile(`^npm (?:error|ERR!) ?`)
 	warningRe        = regexp.MustCompile(`(?i)^(?:npm )?warn(?:ing)?\b`)
-	causeRe          = regexp.MustCompile(`(?i)\b(?:error|fatal|failed|failure|denied|refused|cannot|not found|timed out)\b|\bE[A-Z]{4,}:`)
+	causeRe          = regexp.MustCompile(`(?i:\b(?:error|fatal|failed|failure|denied|refused|cannot|not found|timed out)\b)|\bE[A-Z]{4,}:`)
 )
 
 // withoutWarnings drops warning lines. Package managers print them around the
