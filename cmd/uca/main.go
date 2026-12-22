@@ -16,6 +16,7 @@ import (
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
 	"github.com/chhoumann/uca/internal/detect"
+	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/vercache"
 )
 
@@ -53,6 +54,15 @@ type result struct {
 	UpdateCmd string
 	Method    agents.Kind
 	Explain   string
+	// These describe a failure to a person: the command that failed (UpdateCmd
+	// may be the batch it was retried from), the output line that names the
+	// problem, and what to do about it. JSON carries the hint in Explain.
+	FailedCmd string
+	// TargetUnknown marks a dry run whose latest version could not be looked up.
+	// After then repeats Before, which JSON has always reported.
+	TargetUnknown bool
+	Cause         string
+	Hint          string
 }
 
 var buildVersion = "dev"
@@ -63,11 +73,11 @@ func main() {
 
 	opts, err := parseFlags(os.Args[1:])
 	if err != nil {
-		// parseFlags already printed the error and the custom usage to stderr.
+		printUsageError(err)
 		os.Exit(2)
 	}
 	if opts.Help {
-		usage()
+		printHelp(os.Stdout, stdoutStyle())
 		return
 	}
 	if opts.Version {
@@ -75,8 +85,7 @@ func main() {
 		return
 	}
 	if err := validateOptions(opts); err != nil {
-		fmt.Fprintf(os.Stderr, "uca: %v\n", err)
-		usageTo(os.Stderr)
+		printUsageError(err)
 		os.Exit(2)
 	}
 
@@ -87,25 +96,18 @@ func main() {
 	}
 	selected, unknown := filterAgents(all, opts.Only, opts.Skip)
 	if len(selected) == 0 {
-		if opts.Check {
-			// Keep --check's own output schema, and signal a typo'd selection
-			// (unknown names) with a non-zero exit so it isn't mistaken for "all
-			// healthy".
-			if opts.JSON {
-				printJSONOrExit(buildCheckReport(nil, unknown))
-			} else {
-				fmt.Fprintln(os.Stdout, noSelectionMessage(unknown, all))
-			}
-			if len(unknown) > 0 {
-				os.Exit(2)
-			}
-			return
-		}
-		if opts.JSON {
+		// Keep each mode's own JSON schema, and signal a typo'd selection
+		// (unknown names) with a non-zero exit so it isn't mistaken for "all
+		// healthy".
+		switch {
+		case opts.JSON && opts.Check:
+			printJSONOrExit(buildCheckReport(nil, unknown))
+		case opts.JSON:
 			printJSONOrExit(buildReport(nil, unknown, opts))
-		} else {
+		case len(unknown) > 0:
+			fmt.Fprintf(os.Stderr, "uca: %s\n", noSelectionMessage(unknown, all))
+		default:
 			fmt.Fprintln(os.Stdout, noSelectionMessage(unknown, all))
-			printSummary(nil, unknown)
 		}
 		if len(unknown) > 0 {
 			os.Exit(2)
@@ -133,13 +135,24 @@ func main() {
 	}
 
 	verCache = vercache.Open()
+	start := time.Now()
+	uiEnabled := shouldShowUI(opts)
 
 	if opts.Check {
-		checkResults := runCheck(ctx, selected, env)
-		verCache.Save() // best-effort; a failed save just re-runs version reads next time
-		if opts.JSON {
-			printJSONOrExit(buildCheckReport(checkResults, unknown))
+		var checkResults []checkResult
+		check := func() { checkResults = runCheck(ctx, selected, env) }
+		if uiEnabled {
+			ui.NewRenderer(os.Stdout).Spin(fmt.Sprintf("checking %d agents", len(selected)), check)
 		} else {
+			check()
+		}
+		verCache.Save() // best-effort; a failed save just re-runs version reads next time
+		switch {
+		case opts.JSON:
+			printJSONOrExit(buildCheckReport(checkResults, unknown))
+		case uiEnabled:
+			newReport(ctx, opts, unknown).check(checkResults)
+		default:
 			printCheck(checkResults, unknown, opts)
 		}
 		if ctx.Err() == context.Canceled {
@@ -151,22 +164,17 @@ func main() {
 		return
 	}
 
-	uiEnabled := shouldShowUI(opts)
 	results := runAll(ctx, selected, env, opts, uiEnabled)
 	verCache.Save() // best-effort; a failed save just re-runs version reads next time
 
-	if opts.JSON {
+	switch {
+	case opts.JSON:
 		printJSONOrExit(buildReport(results, unknown, opts))
-	} else {
-		if !uiEnabled {
-			printResults(results, opts)
-		} else {
-			fmt.Fprintln(os.Stdout)
-			if opts.Explain && !opts.Quiet {
-				printExplainDetails(results)
-			}
-		}
-		printLogs(results, opts)
+	case uiEnabled:
+		newReport(ctx, opts, unknown).update(results, time.Since(start))
+	default:
+		printResults(results, opts)
+		report{out: os.Stdout, opts: opts}.plainDetails(results)
 		printSummary(results, unknown)
 	}
 
@@ -187,46 +195,54 @@ func printJSONOrExit(report any) {
 	}
 }
 
+// flagSet declares every option. Descriptions live in printHelp.
+func flagSet(opts *options) *flag.FlagSet {
+	fs := flag.NewFlagSet("uca", flag.ContinueOnError)
+	// main prints the error; keep the flag package's own dump out of it.
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&opts.Parallel, "p", false, "")
+	fs.BoolVar(&opts.Parallel, "parallel", false, "")
+	fs.BoolVar(&opts.Serial, "serial", false, "")
+	fs.BoolVar(&opts.Safe, "safe", false, "")
+	fs.DurationVar(&opts.Timeout, "timeout", 15*time.Minute, "")
+	fs.IntVar(&opts.Concurrency, "concurrency", 0, "")
+	fs.BoolVar(&opts.Verbose, "v", false, "")
+	fs.BoolVar(&opts.Verbose, "verbose", false, "")
+	fs.BoolVar(&opts.Quiet, "q", false, "")
+	fs.BoolVar(&opts.Quiet, "quiet", false, "")
+	fs.BoolVar(&opts.DryRun, "n", false, "")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "")
+	fs.BoolVar(&opts.Force, "f", false, "")
+	fs.BoolVar(&opts.Force, "force", false, "")
+	fs.BoolVar(&opts.Check, "check", false, "")
+	fs.BoolVar(&opts.Explain, "explain", false, "")
+	fs.BoolVar(&opts.JSON, "json", false, "")
+	fs.StringVar(&opts.Only, "only", "", "")
+	fs.StringVar(&opts.Skip, "skip", "", "")
+	fs.BoolVar(&opts.Help, "h", false, "")
+	fs.BoolVar(&opts.Help, "help", false, "")
+	fs.BoolVar(&opts.Version, "version", false, "")
+	return fs
+}
+
 func parseFlags(args []string) (options, error) {
 	var opts options
-	fs := flag.NewFlagSet("uca", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	// On a parse error, render the polished custom usage (to stderr) instead of
-	// Go's raw PrintDefaults dump, keeping error output consistent with --help.
-	fs.Usage = func() { usageTo(os.Stderr) }
-	fs.BoolVar(&opts.Parallel, "p", false, "run updates in parallel")
-	fs.BoolVar(&opts.Parallel, "parallel", false, "run updates in parallel")
-	fs.BoolVar(&opts.Serial, "serial", false, "run updates sequentially")
-	fs.BoolVar(&opts.Safe, "safe", false, "use safer execution (limits concurrency)")
-	fs.DurationVar(&opts.Timeout, "timeout", 15*time.Minute, "timeout per update command (0 disables)")
-	fs.IntVar(&opts.Concurrency, "concurrency", 0, "max concurrent update commands (0 disables)")
-	fs.BoolVar(&opts.Verbose, "v", false, "show update command output")
-	fs.BoolVar(&opts.Verbose, "verbose", false, "show update command output")
-	fs.BoolVar(&opts.Quiet, "q", false, "summary only")
-	fs.BoolVar(&opts.Quiet, "quiet", false, "summary only")
-	fs.BoolVar(&opts.DryRun, "n", false, "print commands without executing")
-	fs.BoolVar(&opts.DryRun, "dry-run", false, "print commands without executing")
-	fs.BoolVar(&opts.Force, "f", false, "run updates even when already at the latest version")
-	fs.BoolVar(&opts.Force, "force", false, "run updates even when already at the latest version")
-	fs.BoolVar(&opts.Check, "check", false, "report which agents are outdated, do not update")
-	fs.BoolVar(&opts.Explain, "explain", false, "explain detection and update method")
-	fs.BoolVar(&opts.JSON, "json", false, "emit machine-readable JSON (implies no live UI)")
-	fs.StringVar(&opts.Only, "only", "", "comma-separated agent list")
-	fs.StringVar(&opts.Skip, "skip", "", "comma-separated agent list to exclude")
-	fs.BoolVar(&opts.Help, "h", false, "show help")
-	fs.BoolVar(&opts.Help, "help", false, "show help")
-	fs.BoolVar(&opts.Version, "version", false, "show version")
+	fs := flagSet(&opts)
 	if err := fs.Parse(args); err != nil {
+		if name, ok := strings.CutPrefix(err.Error(), "flag provided but not defined: -"); ok {
+			dashes := "--"
+			if len(name) == 1 {
+				dashes = "-"
+			}
+			return opts, fmt.Errorf("unknown option %s%s", dashes, name)
+		}
 		return opts, err
 	}
 	if fs.NArg() > 0 {
 		// flag.Parse stops at the first positional, so anything after it
 		// (including flags) would be silently dropped and the run would proceed
 		// with defaults. Fail loudly instead.
-		err := fmt.Errorf("unexpected argument %q (select agents with --only/--skip)", fs.Arg(0))
-		fmt.Fprintf(os.Stderr, "uca: %v\n", err)
-		usageTo(os.Stderr)
-		return opts, err
+		return opts, fmt.Errorf("unexpected argument %q (select agents with --only or --skip)", fs.Arg(0))
 	}
 	applyEnvDefaults(&opts, fs)
 	return opts, nil
@@ -296,50 +312,4 @@ func validateOptions(opts options) error {
 		return errors.New("--timeout must be >= 0")
 	}
 	return nil
-}
-
-func usage() {
-	usageTo(os.Stdout)
-}
-
-func usageTo(w io.Writer) {
-	fmt.Fprintf(w, `uca - update multiple coding-agent CLIs
-
-Usage:
-  uca [options]
-
-Options:
-  -p, --parallel    run updates in parallel (default)
-      --serial      run updates sequentially
-      --safe        safer execution (limits concurrency)
-      --timeout D     timeout per update command (0 disables, default 15m)
-      --concurrency N max concurrent update commands (0 disables)
-  -v, --verbose     show update command output for each agent
-  -q, --quiet       suppress per-agent version lines (summary only)
-  -n, --dry-run     print commands that would run, do not execute
-  -f, --force       run updates even when already at the latest version
-      --check       report which agents are outdated, do not update (exit 10 if any are)
-      --explain     show detection details and chosen update method
-      --json        emit machine-readable JSON (implies no live UI)
-      --only LIST   comma-separated agent list to include
-      --skip LIST   comma-separated agent list to exclude
-      --version     show version
-  -h, --help        show usage
-
-Examples:
-  uca                      update every detected agent
-  uca -n --only claude     preview the claude update only
-  uca --check              report which agents are outdated (no changes)
-  uca --json | jq .        machine-readable results
-
-Environment (used as defaults; flags override):
-  UCA_TIMEOUT, UCA_CONCURRENCY, UCA_ONLY, UCA_SKIP, UCA_SERIAL, UCA_SAFE
-
-Config: define extra agents in <user-config-dir>/uca/config.json (or $UCA_CONFIG),
-  e.g. {"agents":[{"name":"x","binary":"x","versionCmd":["x","--version"],
-  "strategies":[{"kind":"npm","package":"x"}]}]}. Same-name entries override
-  built-ins; a node strategy is per-manager, so list each manager you use.
-
-Note: 'agent' (cursor) and 'agy' (antigravity) are accepted as aliases in --only/--skip.
-`)
 }

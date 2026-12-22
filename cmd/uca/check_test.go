@@ -71,7 +71,7 @@ func TestPrintCheck(t *testing.T) {
 	for _, want := range []string{
 		"outdated (1.0.0 -> 1.1.0)",
 		"up-to-date (1.0.0)",
-		"2.0.0 (latest unknown)",
+		"claude   unknown (2.0.0)",
 		"outdated: copilot",
 		"up-to-date: codex",
 		"skipped (unknown): bogus",

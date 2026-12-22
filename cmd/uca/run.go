@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/vercache"
 	"github.com/chhoumann/uca/internal/version"
-	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
 
@@ -33,7 +33,7 @@ const versionCmdTimeout = 10 * time.Second
 var verCache *vercache.Cache
 
 func shouldShowUI(opts options) bool {
-	return !opts.Quiet && !opts.JSON && term.IsTerminal(int(os.Stdout.Fd()))
+	return !opts.Quiet && !opts.JSON && !ui.IsDumb() && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 func runAll(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options, uiEnabled bool) []result {
@@ -147,7 +147,13 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 			if w.Cmd == nil {
 				w.res.Status = agents.StatusSkipped
 				w.res.Reason = w.Reason
-				if w.res.Reason == "" {
+				switch {
+				case errors.Is(ctx.Err(), context.Canceled):
+					// The user interrupted detection, so its verdict means nothing.
+					// A dry run also gets here past its time budget: that verdict
+					// stands.
+					w.res.Reason = agents.ReasonCanceled
+				case w.res.Reason == "":
 					w.res.Reason = agents.ReasonMissing
 				}
 			}
@@ -192,6 +198,7 @@ func preview(ctx context.Context, tasks []updateTask, env *detect.Env, opts opti
 			for _, w := range pending {
 				w.res.Status = agents.StatusDryRun
 				if w.res.After == "" {
+					w.res.TargetUnknown = true
 					w.res.After = w.res.Before
 				}
 				w.emit(events, agents.PhaseFinish)
@@ -334,7 +341,7 @@ func runTask(ctx context.Context, task updateTask, cmd []string, env *detect.Env
 func retryLog(batch, individual string) string {
 	batch = strings.TrimRight(batch, "\n")
 	individual = strings.TrimSpace(individual)
-	if strings.TrimSpace(batch) == "" {
+	if strings.TrimSpace(batch) == "" || strings.TrimSpace(batch) == individual {
 		return individual
 	}
 	if individual == "" {
@@ -352,70 +359,79 @@ type updateEvent struct {
 }
 
 func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options) []result {
-	events := make(chan updateEvent, len(selected)*4)
-	done := make(chan struct{})
-
-	rows := make([]ui.Row, len(selected))
-	nameWidth := 0
-	for i, agent := range selected {
-		rows[i] = ui.Row{Name: agent.Name, Status: agents.StatusPending, Visible: false}
-		nameWidth = max(nameWidth, runewidth.StringWidth(agent.Name))
-	}
-
-	renderer := ui.NewRenderer(os.Stdout)
-	renderer.DryRun = opts.DryRun
-	start := time.Now()
-	renderer.HideCursor()
-	totalAgents := len(selected)
-	detected := make([]bool, len(selected))
-	detectedCount := 0
-	renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-
-	ticker := time.NewTicker(120 * time.Millisecond)
+	// Room for every agent's detect, start, and finish events: workers never
+	// wait for the terminal.
+	events := make(chan updateEvent, len(selected)*3)
+	var results []result
 	go func() {
-		defer close(done)
-		for {
-			select {
-			case ev, ok := <-events:
-				if !ok {
-					ticker.Stop()
-					renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-					return
-				}
-				if ev.Phase == agents.PhaseDetect && !detected[ev.Index] {
-					detected[ev.Index] = true
-					detectedCount++
-				}
-				ui.ApplyEvent(&rows[ev.Index], toUIEvent(ev))
-				renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-			case <-ticker.C:
-				renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-			}
-		}
+		defer close(events)
+		results = runAllWithEvents(ctx, selected, env, opts, events)
 	}()
 
-	results := runAllWithEvents(ctx, selected, env, opts, events)
-	close(events)
-	<-done
-	renderer.ShowCursor()
+	rows := make([]ui.Row, len(selected))
+	for i, agent := range selected {
+		rows[i].Name = agent.Name
+	}
+	detected := 0
+	start := time.Now()
+	r := ui.NewRenderer(os.Stdout)
+	ui.Animate(r, events, func(ev updateEvent) {
+		if ev.Phase == agents.PhaseDetect {
+			detected++
+		}
+		ui.ApplyEvent(&rows[ev.Index], toUIEvent(ev))
+	}, func() []string {
+		return r.Frame(rows, start, detected)
+	}, func() []string {
+		return r.Table(rows, r.LineWidth(), time.Now())
+	})
 	return results
 }
 
 // toUIEvent adapts the orchestrator's updateEvent into the dashboard's flat
 // view-model so internal/ui need not depend on the result/options types.
 func toUIEvent(ev updateEvent) ui.Event {
-	return ui.Event{
+	out := ui.Event{
 		Index:    ev.Index,
 		Phase:    ev.Phase,
-		Status:   ev.Result.Status,
-		Reason:   ev.Result.Reason,
-		Method:   ev.Result.Method,
+		Status:   outcome(ev.Result),
 		Before:   ev.Result.Before,
 		After:    ev.Result.After,
 		Duration: ev.Result.Duration,
 		Time:     ev.Time,
 		Show:     ev.Show,
 	}
+	switch {
+	case ev.Result.TargetUnknown:
+		out.After = "latest"
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusManual:
+		out.Note = manualNote
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnreadable:
+		out.After = "unknown"
+	case out.Status == agents.StatusUpdated && out.Before == "" && out.After == "":
+		out.Before = noVersion
+	}
+	return out
+}
+
+const (
+	manualNote = "no supported updater found"
+	noVersion  = "version unknown"
+)
+
+// outcome is the status shown to people. It splits cases that JSON lumps
+// together, and does not call an update done when the agent could say which
+// version it is before, but not after.
+func outcome(res result) agents.Status {
+	switch {
+	case res.Status == agents.StatusSkipped && res.Reason == agents.ReasonManualInstall:
+		return ui.StatusManual
+	case res.Reason == agents.ReasonCanceled:
+		return ui.StatusCanceled
+	case res.Status == agents.StatusUpdated && res.Before != "" && res.After == "":
+		return ui.StatusUnreadable
+	}
+	return res.Status
 }
 
 // canPrefetchVersion reports whether agent.VersionCmd is guaranteed to be the

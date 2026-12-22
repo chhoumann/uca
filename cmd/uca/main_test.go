@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -123,11 +122,7 @@ func TestParseFlagsRejectsPositionalArgs(t *testing.T) {
 }
 
 func TestJSONWriteFailure(t *testing.T) {
-	if mode := os.Getenv("UCA_TEST_JSON_MODE"); mode == "--dry-run" || mode == "--check" {
-		os.Args = []string{"uca", "--json", mode, "--only", "amp"}
-		main()
-		return
-	}
+	fakeMachine(t)
 	// A read-only stdout makes writes fail without depending on Linux's /dev/full.
 	out, err := os.Open(os.DevNull)
 	if err != nil {
@@ -136,8 +131,8 @@ func TestJSONWriteFailure(t *testing.T) {
 	defer out.Close()
 	for _, mode := range []string{"--dry-run", "--check"} {
 		for _, skip := range []string{"", "amp"} {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestJSONWriteFailure$")
-			cmd.Env = []string{"UCA_TEST_JSON_MODE=" + mode, "UCA_SKIP=" + skip, "UCA_NO_VERSION_CACHE=1"}
+			cmd := ucaCommand("--json --only amp " + mode)
+			cmd.Env = append(cmd.Env, "UCA_SKIP="+skip)
 			cmd.Stdout = out
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
@@ -145,27 +140,6 @@ func TestJSONWriteFailure(t *testing.T) {
 			if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(stderr.String(), "JSON") {
 				t.Errorf("%s skip=%q: JSON write failure should exit 1 with a diagnostic, got %v, stderr %q", mode, skip, err, stderr.String())
 			}
-		}
-	}
-}
-
-func TestUnknownOnlySelectionExitsTwo(t *testing.T) {
-	if args := os.Getenv("UCA_TEST_UNKNOWN_ARGS"); args != "" {
-		os.Args = append([]string{"uca"}, strings.Fields(args)...)
-		main()
-		return
-	}
-	for _, args := range []string{
-		"--dry-run --only bogus",
-		"--dry-run --json --only bogus",
-		"--check --only bogus",
-		"--check --json --only bogus",
-	} {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownOnlySelectionExitsTwo$")
-		cmd.Env = []string{"UCA_TEST_UNKNOWN_ARGS=" + args, "UCA_NO_VERSION_CACHE=1"}
-		out, _ := cmd.CombinedOutput()
-		if cmd.ProcessState.ExitCode() != 2 {
-			t.Errorf("uca %s: exit code = %d, want 2 (output: %q)", args, cmd.ProcessState.ExitCode(), string(out))
 		}
 	}
 }

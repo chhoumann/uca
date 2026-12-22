@@ -1,4 +1,4 @@
-// Plain-text and JSON result rendering for non-UI runs.
+// Plain-text and JSON result rendering for pipes, --quiet, and dumb terminals.
 package main
 
 import (
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/ui"
+	"github.com/chhoumann/uca/internal/version"
 )
 
 func cmdString(args []string) string {
@@ -54,62 +56,83 @@ func printDryRunPlan(results []result) {
 	}
 }
 
+// planStep is one command a dry run would execute and the agents it covers.
+type planStep struct {
+	names []string
+	cmd   string
+}
+
+// planSteps lists the commands in order, once each: node agents under one
+// manager share a single install.
+func planSteps(results []result) []planStep {
+	steps := []planStep{}
+	index := map[string]int{}
+	for _, res := range results {
+		if res.Status != agents.StatusDryRun {
+			continue
+		}
+		i, ok := index[res.UpdateCmd]
+		if !ok {
+			i = len(steps)
+			index[res.UpdateCmd] = i
+			steps = append(steps, planStep{cmd: res.UpdateCmd})
+		}
+		steps[i].names = append(steps[i].names, res.Agent.Name)
+	}
+	return steps
+}
+
 // dryRunPlanLines renders the dry-run plan, collapsing agents that share a batch
 // command onto a single line (e.g. "codex, opencode, pi: bun add -g ...") so the
 // batch command is shown once rather than repeated per agent.
 func dryRunPlanLines(results []result) []string {
 	lines := make([]string, 0, len(results))
-	printedCmd := map[string]bool{}
-	for i, res := range results {
+	steps := planSteps(results)
+	for _, res := range results {
 		if res.Status != agents.StatusDryRun {
-			// skipped / other: print individually, in place.
 			lines = append(lines, formatResult(res))
 			continue
 		}
-		if printedCmd[res.UpdateCmd] {
-			continue
+		// A step prints in place of the first agent it covers.
+		if len(steps) > 0 && steps[0].names[0] == res.Agent.Name {
+			lines = append(lines, fmt.Sprintf("%s: %s", strings.Join(steps[0].names, ", "), steps[0].cmd))
+			steps = steps[1:]
 		}
-		printedCmd[res.UpdateCmd] = true
-		names := []string{res.Agent.Name}
-		for _, other := range results[i+1:] {
-			if other.Status == agents.StatusDryRun && other.UpdateCmd == res.UpdateCmd {
-				names = append(names, other.Agent.Name)
-			}
-		}
-		lines = append(lines, fmt.Sprintf("%s: %s", strings.Join(names, ", "), res.UpdateCmd))
 	}
 	return lines
 }
 
-func printExplainDetails(results []result) {
-	for _, res := range results {
-		if strings.TrimSpace(res.Explain) == "" {
-			continue
-		}
-		fmt.Fprintf(os.Stdout, "%s: %s\n", res.Agent.Name, res.Explain)
+// formatResult renders one agent as "name: status versions (time)".
+func formatResult(res result) string {
+	line := res.Agent.Name + ": " + ui.Label(outcome(res))
+	switch res.Status {
+	case agents.StatusDryRun:
+		return fmt.Sprintf("%s: %s", res.Agent.Name, res.UpdateCmd)
+	case agents.StatusSkipped, agents.StatusFailed:
+		line = fmt.Sprintf("%s: %s (%s)", res.Agent.Name, res.Status, res.Reason)
 	}
+	if res.Status == agents.StatusSkipped {
+		return line
+	}
+	line += " " + versionChange(res.Before, res.After)
+	if took := ui.FormatElapsed(res.Duration); took != "" {
+		line += " (" + took + ")"
+	}
+	return line
 }
 
-func formatResult(res result) string {
-	name := res.Agent.Name
-	switch res.Status {
-	case agents.StatusSkipped:
-		return fmt.Sprintf("%s: skipped (%s)", name, res.Reason)
-	case agents.StatusFailed:
-		reason := strings.TrimSpace(res.Reason)
-		if reason != "" {
-			return fmt.Sprintf("%s: failed (%s; %s -> %s (%s))", name, reason, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
-		}
-		return fmt.Sprintf("%s: failed (%s -> %s (%s))", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
-	case agents.StatusDryRun:
-		return fmt.Sprintf("%s: %s", name, res.UpdateCmd)
-	case agents.StatusUpdated:
-		return fmt.Sprintf("%s: %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
-	case agents.StatusUnchanged:
-		return fmt.Sprintf("%s: unchanged %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
-	default:
-		return fmt.Sprintf("%s: unknown", name)
+// versionChange renders "before -> after", or one version when nothing moved.
+// Versions are whatever an agent printed, so they are cleaned like table cells.
+func versionChange(before, after string) string {
+	from, to := version.Change(before, after)
+	from, to = ui.SingleLine(from), ui.SingleLine(to)
+	switch {
+	case from == "" && to == "":
+		return noVersion
+	case from == to:
+		return from
 	}
+	return safeVersion(from) + " -> " + safeVersion(to)
 }
 
 func formatExplain(res result) string {
@@ -177,48 +200,6 @@ func writeJSON(report any) error {
 	return enc.Encode(report)
 }
 
-func printLogs(results []result, opts options) {
-	if opts.DryRun {
-		return
-	}
-	type logGroup struct {
-		names []string
-		log   string
-	}
-	groups := map[string]*logGroup{}
-	order := []string{}
-
-	for _, res := range results {
-		showVerbose := opts.Verbose && (res.Status == agents.StatusUpdated || (res.Status == agents.StatusUnchanged && strings.TrimSpace(res.Log) != ""))
-		if res.Status != agents.StatusFailed && !showVerbose {
-			continue
-		}
-		key := res.UpdateCmd + "\n" + string(res.Status) + "\n" + res.Log
-		group := groups[key]
-		if group == nil {
-			group = &logGroup{log: res.Log}
-			groups[key] = group
-			order = append(order, key)
-		}
-		group.names = append(group.names, res.Agent.Name)
-	}
-
-	for _, key := range order {
-		group := groups[key]
-		printLog(strings.Join(group.names, ", "), group.log)
-	}
-}
-
-func printLog(agentName, log string) {
-	fmt.Fprintf(os.Stdout, "==> %s\n", agentName)
-	trimmed := strings.TrimSpace(log)
-	if trimmed == "" {
-		fmt.Fprintln(os.Stdout, "(no output)")
-		return
-	}
-	fmt.Fprintln(os.Stdout, trimmed)
-}
-
 func printSummary(results []result, unknown []string) {
 	planned := []string{}
 	updated := []string{}
@@ -226,20 +207,28 @@ func printSummary(results []result, unknown []string) {
 	skippedMissing := []string{}
 	skippedCode := []string{}
 	skippedManual := []string{}
+	skippedCanceled := []string{}
 	failed := []string{}
+	unreadable := []string{}
 
 	for _, res := range results {
 		switch res.Status {
 		case agents.StatusDryRun:
 			planned = append(planned, res.Agent.Name)
 		case agents.StatusUpdated:
-			updated = append(updated, res.Agent.Name)
+			if outcome(res) == ui.StatusUnreadable {
+				unreadable = append(unreadable, res.Agent.Name)
+			} else {
+				updated = append(updated, res.Agent.Name)
+			}
 		case agents.StatusUnchanged:
 			unchanged = append(unchanged, res.Agent.Name)
 		case agents.StatusSkipped:
 			switch res.Reason {
 			case agents.ReasonMissingCode:
 				skippedCode = append(skippedCode, res.Agent.Name)
+			case agents.ReasonCanceled:
+				skippedCanceled = append(skippedCanceled, res.Agent.Name)
 			case agents.ReasonManualInstall:
 				skippedManual = append(skippedManual, res.Agent.Name)
 			default:
@@ -252,10 +241,12 @@ func printSummary(results []result, unknown []string) {
 
 	printSummaryLine("dry-run", planned)
 	printSummaryLine("updated", updated)
+	printSummaryLine("unknown", unreadable)
 	printSummaryLine("unchanged", unchanged)
 	printSummaryLine("skipped (missing)", skippedMissing)
 	printSummaryLine("skipped (missing vscode)", skippedCode)
 	printSummaryLine("skipped (manual install)", skippedManual)
+	printSummaryLine("skipped (canceled)", skippedCanceled)
 	if len(unknown) > 0 {
 		printSummaryLine("skipped (unknown)", unknown)
 	}
@@ -276,11 +267,6 @@ func safeVersion(v string) string {
 		return "unknown"
 	}
 	return v
-}
-
-func fmtDuration(d time.Duration) string {
-	seconds := int(d.Round(time.Second).Seconds())
-	return fmt.Sprintf("%ds", seconds)
 }
 
 func hasFailures(results []result) bool {

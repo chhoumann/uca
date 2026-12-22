@@ -13,10 +13,11 @@ import (
 
 var (
 	semverTokenRe = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?\b`)
-	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	// CSI, OSC, then the short forms such as ESC(B, ESC7, and ESC=.
+	ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[0-~]|[0-Z\\^-~])`)
 )
 
-// StripANSI removes terminal CSI and OSC escape sequences from s.
+// StripANSI removes terminal escape sequences from s.
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
@@ -55,6 +56,37 @@ func FormatWithToken(before, newVersion string) string {
 		newVersion = token[:1] + newVersion
 	}
 	return strings.Replace(before, token, newVersion, 1)
+}
+
+// Short returns just the version from a decorated `--version` line, for
+// display: "2.1.354 (Claude Code)" -> "2.1.354". A later token that extends the
+// first is the more specific release identifier ("0.1.0 (0.1.0-R708.1)" ->
+// "0.1.0-R708.1"). Text without a version token is returned unchanged.
+func Short(s string) string {
+	s = strings.TrimSpace(StripANSI(s))
+	tokens := semverTokenRe.FindAllString(s, -1)
+	if len(tokens) == 0 {
+		return s
+	}
+	short := tokens[0]
+	for _, token := range tokens[1:] {
+		if strings.HasPrefix(token, short+"-") {
+			short = token
+		}
+	}
+	return short
+}
+
+// Change returns the two versions to display for a move from before to after.
+// They are equal when nothing moved. When only a secondary version did, such as
+// "1.0.0 (node 24.1.0)" -> "1.0.0 (node 24.2.0)", the full text is kept so the
+// difference stays visible.
+func Change(before, after string) (from, to string) {
+	from, to = Short(before), Short(after)
+	if from == to && !Same(before, after) {
+		return strings.TrimSpace(StripANSI(before)), strings.TrimSpace(StripANSI(after))
+	}
+	return from, to
 }
 
 // Same reports whether two parsed `--version` outputs denote the same version.

@@ -1,0 +1,258 @@
+// Black-box tests: run the real main() in a child process and check what
+// scripts depend on - exit codes, streams, and output free of escapes.
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const ucaArgsEnv = "UCA_TEST_ARGS"
+
+// TestMain turns the test binary into uca itself when ucaArgsEnv is set.
+func TestMain(m *testing.M) {
+	if args, ok := os.LookupEnv(ucaArgsEnv); ok {
+		os.Args = append([]string{"uca"}, strings.Fields(args)...)
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func ucaCommand(args string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0])
+	// Under -race every process sleeps a second before exiting; dozens of
+	// children make that the whole test time. Races are still detected.
+	cmd.Env = append(os.Environ(), ucaArgsEnv+"="+args, "GORACE=atexit_sleep_ms=0")
+	return cmd
+}
+
+func runUCA(t *testing.T, args string) (code int, stdout, stderr string) {
+	t.Helper()
+	cmd := ucaCommand(args)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); cmd.ProcessState == nil {
+		t.Fatalf("start uca %s: %v", args, err)
+	}
+	return cmd.ProcessState.ExitCode(), out.String(), errOut.String()
+}
+
+// fakeMachine installs four agents on an isolated PATH: claude updates, amp is
+// already current, droid fails noisily, and codex is outdated in npm.
+func fakeMachine(t *testing.T) string {
+	t.Helper()
+	dir, _ := fakePathEnv(t, map[string]string{
+		"npm":   fakeNpm("", []string{"@openai/codex"}, false, "0.179.0"),
+		"codex": "#!/bin/sh\necho codex-cli 0.178.1\n",
+		"amp":   "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0 ;; esac\n",
+		"droid": "#!/bin/sh\ncase \"$1\" in --version) echo 1.38.2 ;; update) printf 'downloading 10%%\\rdownloading 99%%\\r\\n\\033[33mnpm warn cleanup Failed to remove some directories\\033[0m\\n\\033[31mError: EACCES: permission denied, open droid\\n    at stack frame\\n'; exit 3 ;; esac\n",
+	})
+	marker := filepath.Join(dir, "claude-updated")
+	writeExec(t, dir, "claude", "#!/bin/sh\ncase \"$1\" in\n"+
+		"  --version) if [ -e '"+marker+"' ]; then echo '2.1.354 (Claude Code)'; else echo '2.1.353 (Claude Code)'; fi ;;\n"+
+		"  update) /bin/sleep 0.4; : > '"+marker+"' ;;\nesac\n")
+	for key, value := range map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(dir, "config"), "UCA_CONFIG": "", "UCA_NO_VERSION_CACHE": "1",
+		"TERM": "xterm-256color", "NO_COLOR": "", "LC_ALL": "en_US.UTF-8",
+	} {
+		t.Setenv(key, value)
+	}
+	return dir
+}
+
+func TestExitCodes(t *testing.T) {
+	dir := fakeMachine(t)
+	badConfig := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badConfig, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args   string
+		config string
+		want   int
+	}{
+		{args: "--help", want: 0},
+		{args: "--version", want: 0},
+		{args: "--only claude,amp", want: 0},
+		{args: "--dry-run", want: 0},
+		{args: "--check --only amp", want: 0},
+		{args: "--skip amp --only amp", want: 0},
+		{args: "--only droid", want: 1},
+		{args: "--only droid --json", want: 1},
+		{args: "--no-such-flag", want: 2},
+		{args: "claude", want: 2},
+		{args: "--serial --parallel", want: 2},
+		{args: "--concurrency -1", want: 2},
+		{args: "--timeout -1s", want: 2},
+		{args: "--only bogus", want: 2},
+		{args: "--check --json --only bogus", want: 2},
+		{args: "--check", config: badConfig, want: 2},
+		{args: "--check", want: 10},
+		{args: "--check --quiet", want: 10},
+		{args: "--check --json", want: 10},
+	} {
+		t.Run(tc.args+tc.config, func(t *testing.T) {
+			t.Setenv("UCA_CONFIG", tc.config)
+			if code, out, errOut := runUCA(t, tc.args); code != tc.want {
+				t.Fatalf("exit code = %d, want %d\nstdout: %s\nstderr: %s", code, tc.want, out, errOut)
+			}
+		})
+	}
+}
+
+func TestInterruptExits130(t *testing.T) {
+	// The fake agent blocks in whichever command the mode runs, and says so.
+	for args, blocksIn := range map[string]string{"--only claude": "update", "--check --only claude": "--version"} {
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			t.Run(args+" "+sig.String(), func(t *testing.T) {
+				fakeMachine(t)
+				started := blockingClaude(t, blocksIn)
+				cmd := ucaCommand(args)
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				signalOnce(t, cmd, started, sig)
+				_ = cmd.Wait()
+				if code := cmd.ProcessState.ExitCode(); code != 130 {
+					t.Fatalf("exit code = %d, want 130", code)
+				}
+			})
+		}
+	}
+}
+
+// blockingClaude replaces the fake claude with one that hangs in the given
+// subcommand after creating the returned file.
+func blockingClaude(t *testing.T, subcommand string) (started string) {
+	t.Helper()
+	started = filepath.Join(t.TempDir(), "started")
+	writeExec(t, os.Getenv("PATH"), "claude", "#!/bin/sh\ncase \"$1\" in "+
+		subcommand+") : > '"+started+"'; exec /bin/sleep 60 ;; --version) echo 1.0.0 ;; esac\n")
+	return started
+}
+
+func signalOnce(t *testing.T, cmd *exec.Cmd, started string, sig os.Signal) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !fileExists(started); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("the fake agent never started")
+		}
+	}
+	if err := cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+var (
+	timeRe     = regexp.MustCompile(` \(\d+\.\ds\)`)
+	controlsRe = regexp.MustCompile(`[^\n\t\x20-\x7e]`)
+)
+
+func TestPipedOutput(t *testing.T) {
+	fakeMachine(t)
+	_, out, _ := runUCA(t, "--only claude,amp,droid,pi")
+	want := `amp: unchanged 1.0.0
+claude: updated 2.1.353 -> 2.1.354
+droid: failed (permission) 1.38.2
+pi: skipped (missing)
+
+x droid failed: permission
+  cause    Error: EACCES: permission denied, open droid
+  hint     make the install directory writable, or reinstall without sudo
+  command  droid update
+  details  uca -v --only droid
+
+updated: claude
+unchanged: amp
+skipped (missing): pi
+failed: droid
+`
+	if got := timeRe.ReplaceAllString(out, ""); got != want {
+		t.Fatalf("piped output =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// The fake droid prints color, an unterminated style, and carriage returns.
+// None of it may reach a pipe, in any mode that shows command output.
+func TestPipedVerboseLogIsCompleteAndClean(t *testing.T) {
+	fakeMachine(t)
+	_, out, errOut := runUCA(t, "-v --only claude,droid")
+	if bad := controlsRe.FindString(out + errOut); bad != "" {
+		t.Fatalf("piped output contains %q: %q", bad, out+errOut)
+	}
+	log := "==> droid\ndownloading 10%\ndownloading 99%\nnpm warn cleanup Failed to remove some directories\nError: EACCES: permission denied, open droid\n    at stack frame\n"
+	if !strings.Contains(out, log) {
+		t.Fatalf("-v did not print the whole log:\n%s\nwant it to contain\n%s", out, log)
+	}
+}
+
+// An update that leaves the agent unable to report a version must not be shown
+// as a plain success at the old version.
+func TestUnreadableVersionAfterUpdate(t *testing.T) {
+	dir := fakeMachine(t)
+	broken := filepath.Join(dir, "broken")
+	writeExec(t, dir, "amp", "#!/bin/sh\ncase \"$1\" in --version) [ -e '"+broken+"' ] && exit 1; echo 1.0.0 ;; update) : > '"+broken+"' ;; esac\n")
+	code, out, _ := runUCA(t, "--only amp")
+	if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != "amp: unknown 1.0.0 -> unknown\nunknown: amp\n" {
+		t.Fatalf("exit %d, output %q", code, got)
+	}
+}
+
+// Whatever an agent prints as its version ends up in a pipe, so it has to be as
+// clean as everything else there.
+func TestPipedVersionsAreClean(t *testing.T) {
+	dir := fakeMachine(t)
+	writeExec(t, dir, "amp", "#!/bin/sh\ncase \"$1\" in --version) printf '\\033[32mloading\\rdev-build\\007\\033[0m\\n' ;; esac\n")
+	for args, want := range map[string]string{
+		"--only amp":         "amp: unchanged loading dev-build\nunchanged: amp\n",
+		"--check --only amp": "amp  unknown (loading dev-build)\nunknown: amp\n",
+	} {
+		if _, out, _ := runUCA(t, args); timeRe.ReplaceAllString(out, "") != want {
+			t.Errorf("uca %s = %q, want %q", args, out, want)
+		}
+	}
+}
+
+// versionCmd is optional in the config. Without it there never was a version to
+// lose, so the update is not reported as having broken anything.
+func TestAgentWithoutVersionCommand(t *testing.T) {
+	dir := fakeMachine(t)
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, []byte(`{"agents":[{"name":"mytool","binary":"mytool","strategies":[{"kind":"native","command":["mytool","update"]}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, dir, "mytool", "#!/bin/sh\n")
+	t.Setenv("UCA_CONFIG", config)
+	_, out, _ := runUCA(t, "--only mytool")
+	if got := timeRe.ReplaceAllString(out, ""); got != "mytool: updated version unknown\nupdated: mytool\n" {
+		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestUsageErrorIsShort(t *testing.T) {
+	fakeMachine(t)
+	for args, want := range map[string]string{
+		"--chekc":  "uca: unknown option --chekc\nRun 'uca --help' for usage.\n",
+		"-z":       "uca: unknown option -z\nRun 'uca --help' for usage.\n",
+		"claude":   "uca: unexpected argument \"claude\" (select agents with --only or --skip)\nRun 'uca --help' for usage.\n",
+		"--only x": "uca: no agents selected (unknown: x; valid: aider, amp, antigravity, claude, cline, codex, copilot, cursor, droid, gemini, grok, muse, omp, opencode, opencode2, pi, roocode)\n",
+	} {
+		if _, out, errOut := runUCA(t, args); out != "" || errOut != want {
+			t.Errorf("uca %s:\nstdout %q\nstderr %q\nwant   %q", args, out, errOut, want)
+		}
+	}
+}

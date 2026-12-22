@@ -206,3 +206,33 @@ func TestCompare(t *testing.T) {
 		}
 	}
 }
+
+func TestShort(t *testing.T) {
+	for in, want := range map[string]string{
+		"2.1.354 (Claude Code)":          "2.1.354",
+		"codex-cli 0.179.0":              "0.179.0",
+		"2026.12.18-b07d2aa":             "2026.12.18-b07d2aa",
+		"Muse Code 0.1.0 (0.1.0-R708.1)": "0.1.0-R708.1",
+		"1.4.0 (node 24.1.0)":            "1.4.0",
+		"nightly":                        "nightly",
+		"":                               "",
+	} {
+		if got := Short(in); got != want {
+			t.Errorf("Short(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestChange(t *testing.T) {
+	for _, tc := range []struct{ before, after, from, to string }{
+		{"2.1.353 (Claude Code)", "2.1.354 (Claude Code)", "2.1.353", "2.1.354"},
+		{"0.1.0 [stable]", "0.1.0", "0.1.0", "0.1.0"},
+		{"1.0.0", "", "1.0.0", ""},
+		// Only the secondary version moved: hiding it would show "1.0.0" as updated.
+		{"1.0.0 (node 24.1.0)", "1.0.0 (node 24.2.0)", "1.0.0 (node 24.1.0)", "1.0.0 (node 24.2.0)"},
+	} {
+		if from, to := Change(tc.before, tc.after); from != tc.from || to != tc.to {
+			t.Errorf("Change(%q, %q) = %q, %q, want %q, %q", tc.before, tc.after, from, to, tc.from, tc.to)
+		}
+	}
+}

@@ -1,203 +1,213 @@
-# uca
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <img src="assets/hero-light.svg" width="100%" alt="uca, drawn as four parallel lanes: copilot, opencode, codex, and claude enter at their old versions and leave at the new ones">
+  </picture>
+</p>
 
-`uca` updates multiple coding-agent CLIs with one command. Quiet by default, parallel by default.
+`uca` updates every coding-agent CLI on your machine with one command. It finds what you have installed, runs each agent's own update method in parallel, and shows which versions changed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
+  <img src="assets/demo-light.svg" width="100%" alt="Two terminals. uca --check lists seven outdated agents with their current and latest versions. uca then updates all seven at the same time in 4.5 seconds.">
+</picture>
 
 ## Install
 
-### Homebrew (recommended)
 ```bash
-brew install chhoumann/tap/uca
+brew install chhoumann/tap/uca                      # Homebrew
+go install github.com/chhoumann/uca/cmd/uca@latest  # Go 1.26 or later
 ```
 
-### Go install
+Or download a binary for macOS or Linux from [Releases](https://github.com/chhoumann/uca/releases/latest).
+
+## Use
+
 ```bash
-go install github.com/chhoumann/uca/cmd/uca@latest
+uca                       # update everything that is installed
+uca --check               # show what is outdated, change nothing
+uca --dry-run             # show the commands that would run, change nothing
+uca --only claude,codex   # update just these
+uca --skip aider          # update all but this
 ```
 
-## Usage
-```bash
-uca [options]
+If an update fails, the others carry on. You get the line that names the problem, a hint, and the command to run by hand:
+
+```
+✗ droid failed: permission
+  cause    Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/droid'
+  hint     make the install directory writable, or reinstall without sudo
+  command  npm install -g droid@latest
+  details  uca -v --only droid
 ```
 
-Options:
-- `-p, --parallel` run updates in parallel (default)
-- `--serial` run updates sequentially
-- `--safe` safer execution (limits concurrency)
-- `--timeout <duration>` timeout per update command (default `15m`, `0` disables)
-- `--concurrency <n>` max concurrent update commands (`0` disables)
-- `-v, --verbose` show update command output for each agent
-- `-q, --quiet` suppress per-agent version lines (summary only)
-- `-n, --dry-run` print commands that would run, do not execute
-- `-f, --force` run update commands even for agents already at the latest version
-- `--check` report which agents are outdated, do not update (exit 10 if any are)
-- `--explain` show detection details and chosen update method
-- `--json` emit machine-readable JSON (implies no live UI; exit 1 if the report cannot be written)
-- `--only <list>` comma-separated agent list to include (e.g. `claude,codex`)
-- `--skip <list>` comma-separated agent list to exclude
-- `--version` show version
-- `-h, --help` show usage
+## How it works
 
-### Environment variables
+- **It uses the installer you used.** `uca` looks at global bin directories and package lists to see which package manager owns each agent. An agent it cannot place is left alone.
+- **It batches.** Agents that share a node package manager go into one install command. If that fails, each is retried on its own, so one broken package does not block the rest.
+- **It stays out of its own way.** Different package managers run in parallel. The same one never runs twice at once.
+- **It skips what is current**, when it can tell: packages from npm and bun, and VS Code extensions. Everything else always runs. `--force` updates the current ones anyway.
 
-Flags override environment defaults:
-- `UCA_TIMEOUT` default for `--timeout` (e.g. `5m`, `0`)
-- `UCA_CONCURRENCY` default for `--concurrency`
-- `UCA_ONLY` / `UCA_SKIP` default agent selection lists
-- `UCA_SERIAL` / `UCA_SAFE` set to `1`/`true`/`yes`/`on` to enable `--serial` or `--safe` (`-p`/`--parallel` overrides `UCA_SERIAL`)
-- `UCA_CONFIG` custom path to `config.json` (defaults to `<user-config-dir>/uca/config.json`)
-- `UCA_NO_REGISTRY_HTTP=1` disable direct npm/VS Code Marketplace HTTP lookups (fall back to package-manager CLIs)
-- `UCA_NO_VERSION_CACHE=1` disable persistent version-command caching
-
-### Exit codes
-
-- `0` success (all updates succeeded/unchanged/skipped, or no outdated agents in `--check`)
-- `1` one or more agent updates failed, or `--json` output could not be written
-- `2` invalid flags, unexpected positional arguments, invalid config, or `--only` matched zero agents due to unknown names
-- `10` one or more agents are outdated (`--check` mode)
-- `130` interrupted (`SIGINT` / `SIGTERM`)
-
-Agents are selected with `--only`/`--skip`; positional arguments are rejected
-(`uca claude` exits with an error instead of silently updating everything).
-`agent` is accepted as an alias for `cursor`, and `agy` for `antigravity`, in
-`--only` and `--skip`.
-
-When uca can prove an agent is already at the latest version from the package
-manager's own metadata (global `package.json` vs the npm registry, VS Code's
-extensions manifest vs the Marketplace), it skips that agent's update command
-and reports it unchanged. Use `--force` to run the update commands anyway.
-Brew agents and native updaters (like `claude update`) always run: a local tap
-clone is only as fresh as the last `brew update`, and only a native updater
-knows its own latest version.
-
-## Examples
-
-Update everything:
-```bash
-uca
-```
-
-Parallel update with verbose logs:
-```bash
-uca -v
-```
-
-Serial update:
-```bash
-uca --serial
-```
-
-Preview updates for claude and codex
-
-```console
-$ uca --only claude,codex --dry-run
-claude: claude update
-codex: npm install -g @openai/codex@latest
-dry-run: claude codex
-```
-
-Show only the check summary
-
-```console
-$ uca --check --quiet --only codex,gemini
-outdated: codex
-up-to-date: gemini
-```
-
-Explain detection and method:
-```bash
-uca --explain
-```
+Run `uca --explain --dry-run` to see how each agent was found and what would run.
 
 ## Supported agents
 
-- amp (`amp update`)
-- gemini (npm/pnpm/yarn/bun `@google/gemini-cli`)
-- claude (`claude update`)
-- codex (npm/pnpm/yarn/bun `@openai/codex`)
-- opencode (npm/pnpm/yarn/bun `opencode-ai` or `@opencode/cli`, selected from the package that owns the executable)
-- opencode2 (npm/pnpm/yarn/bun `@opencode/cli`; existing `@opencode-ai/cli@beta` installations keep their beta channel)
-- droid (npm/pnpm/yarn/bun `droid` or `droid update`)
-- cursor (`agent update`, falling back to `cursor-agent update`)
-- copilot (Homebrew `copilot-cli` or npm/pnpm/yarn/bun `@github/copilot`)
-- cline (npm/pnpm/yarn/bun `cline` or VS Code extension `saoudrizwan.claude-dev`)
-- roocode (VS Code extension `RooVeterinaryInc.roo-cline`)
-- aider (uv tool `aider-chat` or pip `aider-chat`)
-- pi (npm/pnpm/yarn/bun `@earendil-works/pi-coding-agent`)
-- omp (`omp update`, falling back to Homebrew `omp` or bun `@oh-my-pi/pi-coding-agent`)
-- grok (npm/pnpm/yarn/bun `@xai-official/grok` or `grok update`)
-- muse (Muse launcher self-update)
-- antigravity (`agy update`)
+Where a package is listed, `uca` updates it with whichever of npm, pnpm, yarn, or bun installed it.
 
-When `opencode` and `opencode2` belong to the same package, UCA updates that package once.
+| Agent | How it is updated |
+| --- | --- |
+| `aider` | `aider-chat` with uv or pip |
+| `amp` | `amp update` |
+| `antigravity`, `agy` | `agy update` |
+| `claude` | `claude update` |
+| `cline` | package `cline`, or the VS Code extension |
+| `codex` | package `@openai/codex` |
+| `copilot` | Homebrew `copilot-cli`, or package `@github/copilot` |
+| `cursor`, `agent` | `agent update` or `cursor-agent update` |
+| `droid` | package `droid`, or `droid update` |
+| `gemini` | package `@google/gemini-cli` |
+| `grok` | package `@xai-official/grok`, or `grok update` |
+| `muse` | the Muse launcher's own updater |
+| `omp` | `omp update`, Homebrew `omp`, or bun `@oh-my-pi/pi-coding-agent` |
+| `opencode` | package `opencode-ai` or `@opencode/cli` |
+| `opencode2` | package `@opencode/cli`, or the beta channel of `@opencode-ai/cli` |
+| `pi` | package `@earendil-works/pi-coding-agent` |
+| `roocode` | the VS Code extension |
 
-## Live output
+`--check` shows `unknown` for agents that update themselves and for uv and pip packages. Their latest version cannot be looked up, but `uca` still updates them.
 
-When `uca` is run in a TTY, it shows a live status dashboard with progress, versions, and timings for installed agents. It also prints an instant boot line and streams agents into the dashboard as they’re detected. Piped output includes completed lines and the summary. Use `--quiet` to suppress per-agent lines, including in `--check` mode.
+<details>
+<summary><b>Add your own agent</b></summary>
+<br>
 
-
-## Custom agents (config)
-
-Define extra agents in `<user-config-dir>/uca/config.json` (or `$UCA_CONFIG`).
-The file must contain a single JSON object. Entries with the same name override built-ins:
+Put this in `uca/config.json` in your config directory (`~/.config` on Linux, `~/Library/Application Support` on macOS):
 
 ```json
-{"agents": [{
-  "name": "mytool",
-  "binary": "mytool",
-  "versionCmd": ["mytool", "--version"],
-  "strategies": [{"kind": "npm", "package": "mytool"}]
-}]}
+{
+  "agents": [
+    {
+      "name": "mytool",
+      "binary": "mytool",
+      "versionCmd": ["mytool", "--version"],
+      "strategies": [
+        { "kind": "npm", "package": "mytool" },
+        { "kind": "native", "command": ["mytool", "update"] }
+      ]
+    }
+  ]
+}
 ```
 
-A strategy is one update mechanism, tried in order. Each kind requires the
-field it cannot work without, validated at load time: `native` needs
-`command`; `npm`/`pnpm`/`yarn`/`bun` need `package` (plus the agent-level
-`binary` for bin-dir matching, one strategy per manager you use);
-`brew`/`pip`/`uv` need `package`. Put `extensionId` on the `vscode` strategy. Only that strategy reads the extension version.
+Strategies are tried in order, and the first that matches your install is used.
 
-## Detection strategy
+- `native` needs `command`.
+- `npm`, `pnpm`, `yarn`, and `bun` need `package`, and `binary` on the agent.
+- `brew`, `uv`, and `pip` need `package`.
+- `vscode` needs `extensionId`.
 
-`uca` only updates agents it can confidently detect. It checks:
-- built-in update commands for native CLIs
-- Homebrew formulas
-- npm/pnpm/yarn/bun global bins and package lists
-- uv tool installs
-- pip packages
-- VS Code extensions (via `code`, `codium`, or `code-insiders`)
+An agent with the same name as a built-in one replaces it.
 
-If a tool is installed but managed by an unknown method, it is marked as manual and skipped.
+</details>
 
-## Performance & reliability notes
+## Reference
 
-- Node strategies with a custom `command` or a version spec run individually. Other Node packages share one install per manager.
-- Both previews and updates exclude packages confirmed current from the install command. Use `--force` to include them. If exact metadata is unavailable, the command stays in the plan.
-- Version probes can run concurrently. Each manager runs one update at a time and refreshes the affected versions before the next update.
-- Cursor's `cursor-agent` fallback is selected only when detecting the installed CLI; failed `agent update` runs are reported as failures rather than retried with `cursor-agent`.
+<details>
+<summary><b>Options</b></summary>
+<br>
 
-## Output (default)
 ```
-claude: 2.1.19 -> 2.1.19 (8s)
-...
-updated: amp claude codex opencode
-unchanged: gemini
-skipped (missing): cursor
+Preview
+      --check           show which agents are outdated, change nothing
+  -n, --dry-run         show the commands that would run, change nothing
+
+Select
+      --only LIST       only these agents, comma-separated
+      --skip LIST       every agent except these
+  -f, --force           run updates even when already at the latest version
+
+Run
+  -p, --parallel        update agents in parallel (default)
+      --serial          update agents one at a time
+      --safe            one at a time, or N at a time with --concurrency N
+      --concurrency N   run at most N updates at once (default 0, no limit)
+      --timeout TIME    stop an update after this long (default 15m, 0 never)
+
+Output
+      --explain         also show how each agent was found
+  -v, --verbose         show the full output of every update command
+  -q, --quiet           print only failures and the summary
+      --json            print machine-readable JSON
+      --version         print the version
+  -h, --help            print this help
 ```
 
-### JSON output (`--json`)
+</details>
 
-Unavailable versions are omitted from JSON.
+<details>
+<summary><b>Environment variables</b></summary>
+<br>
 
-Updates and dry runs emit `{ "dryRun": bool, "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `status` (`updated`, `unchanged`, `skipped`, `failed`, `dry-run`, or `unknown`), `durationSeconds`, and optional `method`, `reason`, `before`, `after`, `updateCmd`, and `explain`.
+Options on the command line win over these.
 
-`--check --json` emits `{ "agents": [...], "unknownNames"?: [...], "summary": { ... } }` where each agent entry contains `name`, `state` (`up-to-date`, `outdated`, `unknown`, or `missing`), and optional `method`, `current`, `latest`, `reason`, and `explain`.
+- `UCA_ONLY`, `UCA_SKIP`: default agent lists
+- `UCA_SERIAL`, `UCA_SAFE`: set to `1` to turn the option on
+- `UCA_CONCURRENCY`, `UCA_TIMEOUT`: default values
+- `UCA_CONFIG`: path to the config file
+- `UCA_NO_REGISTRY_HTTP`: set to `1` to look up latest versions with package-manager CLIs instead of HTTP
+- `UCA_NO_VERSION_CACHE`: set to `1` to stop caching installed versions
+- `NO_COLOR`: set to turn color off
+
+</details>
+
+<details>
+<summary><b>Exit codes, JSON, and pipes</b></summary>
+<br>
+
+| Code | Meaning |
+| --- | --- |
+| `0` | success; with `--check`, nothing is outdated |
+| `1` | an update failed, or JSON could not be written |
+| `2` | bad option, argument, or config, or an unknown name left no agent selected |
+| `10` | `--check` found outdated agents |
+| `130` | interrupted |
+
+```console
+$ uca --check --json --only codex
+{
+  "agents": [
+    {
+      "name": "codex",
+      "method": "npm",
+      "state": "outdated",
+      "current": "codex-cli 0.178.1",
+      "latest": "0.179.0",
+      "explain": "npm global bin has codex; updating package @openai/codex via npm"
+    }
+  ],
+  "summary": {
+    "outdated": 1
+  }
+}
+```
+
+With `--check`, `state` is `up-to-date`, `outdated`, `unknown`, or `missing`.
+
+Without it, each agent has a `status` of `updated`, `unchanged`, `skipped`, `failed`, or `dry-run`, plus `before`, `after`, `durationSeconds`, and `updateCmd`. The report also has a top-level `dryRun`.
+
+`reason` says why an agent was skipped or failed. Names that `uca` does not know are listed in `unknownNames`. Empty fields are left out.
+
+Without `--json`, piped output is plain text: one line per agent, a short block for each failure, and a summary. It never contains color or cursor movement.
+
+</details>
 
 ## Development
 
-Building from source requires Go 1.26 or later.
-
 ```bash
 go build ./cmd/uca
+go test -race ./...
+UCA_TRACE=1 uca --check   # log every subprocess to stderr
 ```
 
 ## License
-MIT
+
+[MIT](LICENSE)
