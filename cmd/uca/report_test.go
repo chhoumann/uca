@@ -28,11 +28,16 @@ func TestFailureCause(t *testing.T) {
 		{"npm rename", "npm ERR! code ENOTEMPTY\nnpm ERR! syscall rename\nnpm ERR! ENOTEMPTY: directory not empty, rename 'a' -> 'b'\n", "ENOTEMPTY: directory not empty, rename 'a' -> 'b'"},
 		{"native", "Checking for updates\n\x1b[31mFailed to install: disk full\x1b[0m\nbye\n", "Failed to install: disk full"},
 		{"no error wording", "step one\nstopped at step two\n\n", "stopped at step two"},
+		{"npm warning first", "npm warn cleanup Failed to remove some directories [\nnpm warn cleanup   Error: EPERM: operation not permitted\nnpm WARN old style failed\nnpm error Error: EACCES: permission denied, rename 'a'\n", "Error: EACCES: permission denied, rename 'a'"},
+		{"only warnings", "npm warn cleanup Failed to remove x\n", "npm warn cleanup Failed to remove x"},
+		{"colored progress", "10%\r99%\r\x1b[31mError: disk full\x1b[0m\n", "Error: disk full"},
 		{"silent", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := failureCause(tc.output); got != tc.want {
-				t.Fatalf("failureCause() = %q, want %q", got, tc.want)
+			var res result
+			setFailureResult(&res, 1, []string{"npm", "install", "-g", "x"}, tc.output, 0)
+			if res.Cause != tc.want {
+				t.Fatalf("cause = %q, want %q", res.Cause, tc.want)
 			}
 		})
 	}
@@ -48,7 +53,7 @@ func TestReportSummarizesFailure(t *testing.T) {
 	var b strings.Builder
 	r := report{out: &b, style: ui.Style{Unicode: true}, width: 80}
 	r.update([]result{
-		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusUpdated},
+		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0"},
 		failedResult(),
 		{Agent: agents.Agent{Name: "pi"}, Status: agents.StatusSkipped, Reason: agents.ReasonMissing},
 	}, 4*time.Second)
@@ -56,11 +61,10 @@ func TestReportSummarizesFailure(t *testing.T) {
 ✗ droid failed: permission
   cause    Error: EACCES: permission denied, mkdir
            '/usr/local/lib/node_modules/droid'
-  hint     permission error; check your global install prefix and file
-           permissions
+  hint     make the install directory writable by your user, or reinstall the
+           agent without sudo
   command  npm install -g droid@latest
-
-Rerun with -v for full output.
+  log      uca -v --only droid
 
 1 updated, 1 failed in 4.0s
 not installed: pi
@@ -70,12 +74,37 @@ not installed: pi
 	}
 }
 
-func TestReportVerboseKeepsFullLog(t *testing.T) {
-	out := captureStdout(t, func() {
-		report{out: &strings.Builder{}, width: 80, opts: options{Verbose: true}}.update([]result{failedResult()}, time.Second)
+func TestReportVerboseLogs(t *testing.T) {
+	var b strings.Builder
+	report{out: &b, width: 80, opts: options{Verbose: true}}.logs([]result{
+		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusUnchanged, Log: "\x1b[32malready\rup to date\x1b[0m\n"},
+		{Agent: agents.Agent{Name: "codex"}, Status: agents.StatusUnchanged},
+		{Agent: agents.Agent{Name: "one"}, Status: agents.StatusUpdated, UpdateCmd: "batch"},
+		{Agent: agents.Agent{Name: "two"}, Status: agents.StatusUpdated, UpdateCmd: "batch"},
 	})
-	if !strings.Contains(out, "==> droid\n"+strings.TrimSpace(npmPermissionLog)) {
-		t.Fatalf("-v did not print the full log: %q", out)
+	want := "==> claude\nalready\nup to date\n\n==> one, two\n(no output)\n\n"
+	if b.String() != want {
+		t.Fatalf("logs = %q, want %q", b.String(), want)
+	}
+}
+
+func TestReportExplainMergesPlanIntoEachAgent(t *testing.T) {
+	var b strings.Builder
+	report{out: &b, width: 80, opts: options{DryRun: true, Explain: true}}.update([]result{
+		{Agent: agents.Agent{Name: "codex"}, Method: agents.KindNpm, Status: agents.StatusDryRun, UpdateCmd: "npm install -g a b", Explain: "npm has codex"},
+		{Agent: agents.Agent{Name: "pi"}, Method: agents.KindNpm, Status: agents.StatusDryRun, UpdateCmd: "npm install -g a b", Explain: "npm has pi"},
+	}, time.Second)
+	want := `
+How each agent was found
+  codex  npm  npm has codex
+              $ npm install -g a b
+  pi     npm  npm has pi
+              (same command as codex)
+
+2 planned; nothing was run
+`
+	if b.String() != want {
+		t.Fatalf("report =\n%s\nwant\n%s", b.String(), want)
 	}
 }
 
@@ -91,15 +120,20 @@ func TestReportInterruptedHasNoFailureBlocks(t *testing.T) {
 
 func TestReportDryRunListsCommands(t *testing.T) {
 	batch := "npm install -g @openai/codex@latest opencode-ai@latest"
-	var b strings.Builder
-	report{out: &b, width: 80, opts: options{DryRun: true}}.update([]result{
+	results := []result{
 		{Agent: agents.Agent{Name: "claude"}, Status: agents.StatusDryRun, UpdateCmd: "claude update"},
 		{Agent: agents.Agent{Name: "codex"}, Status: agents.StatusDryRun, UpdateCmd: batch},
 		{Agent: agents.Agent{Name: "opencode"}, Status: agents.StatusDryRun, UpdateCmd: batch},
-	}, time.Second)
-	want := "\nWould run\n  claude update\n  " + batch + "\n\n3 planned; nothing was run\n"
-	if b.String() != want {
-		t.Fatalf("report =\n%s\nwant\n%s", b.String(), want)
+	}
+	for width, commands := range map[int]string{
+		80: "  claude           claude update\n  codex, opencode  " + batch + "\n",
+		60: "  # claude\n  claude update\n  # codex, opencode\n  " + batch + "\n",
+	} {
+		var b strings.Builder
+		report{out: &b, width: width, opts: options{DryRun: true}}.update(results, time.Second)
+		if want := "\nWould run\n" + commands + "\n3 planned; nothing was run\n"; b.String() != want {
+			t.Errorf("report at width %d =\n%s\nwant\n%s", width, b.String(), want)
+		}
 	}
 }
 
@@ -111,11 +145,11 @@ func TestReportCheck(t *testing.T) {
 		{Agent: agents.Agent{Name: "pi"}, State: checkMissing, Reason: agents.ReasonMissing, Explain: "no supported binary"},
 		{Agent: agents.Agent{Name: "omp"}, State: checkMissing, Reason: agents.ReasonManualInstall, Explain: "binary found"},
 	})
-	want := `↑ codex   outdated   0.178.1 -> 0.179.0
-? claude  unknown    2.1.353
-○ omp     manual       no supported updater found
+	want := `↑ codex   outdated    0.178.1 -> 0.179.0
+? claude  unknown     2.1.353
+○ omp     manual        no supported updater found
 
-Detection
+How each agent was found
   codex   npm     npm global bin has codex
   claude  native  binary claude found
   pi              no supported binary
@@ -153,5 +187,15 @@ func TestHelpFits80ColumnsAndCoversEveryFlag(t *testing.T) {
 		if !strings.Contains(help, a.Name) {
 			t.Errorf("help does not mention agent %s", a.Name)
 		}
+	}
+}
+
+func TestReadmeOptionsMatchHelp(t *testing.T) {
+	var b strings.Builder
+	printHelp(&b, ui.Style{})
+	_, options, _ := strings.Cut(b.String(), "\nPreview\n")
+	options, _, _ = strings.Cut(options, "\n\nExamples\n")
+	if readme := string(mustRead(t, "../../README.md")); !strings.Contains(readme, options) {
+		t.Fatalf("the options in README.md are out of date; copy them from uca --help:\n%s", options)
 	}
 }

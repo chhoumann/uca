@@ -13,10 +13,11 @@ import (
 
 var (
 	semverTokenRe = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?\b`)
-	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	// CSI, OSC, then the short forms such as ESC(B, ESC7, and ESC=.
+	ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[0-~]|[0-Z\\^-~])`)
 )
 
-// StripANSI removes terminal CSI and OSC escape sequences from s.
+// StripANSI removes terminal escape sequences from s.
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
@@ -74,6 +75,18 @@ func Short(s string) string {
 		}
 	}
 	return short
+}
+
+// Change returns the two versions to display for a move from before to after.
+// They are equal when nothing moved. When only a secondary version did, such as
+// "1.0.0 (node 24.1.0)" -> "1.0.0 (node 24.2.0)", the full text is kept so the
+// difference stays visible.
+func Change(before, after string) (from, to string) {
+	from, to = Short(before), Short(after)
+	if from == to && !Same(before, after) {
+		return strings.TrimSpace(StripANSI(before)), strings.TrimSpace(StripANSI(after))
+	}
+	return from, to
 }
 
 // Same reports whether two parsed `--version` outputs denote the same version.

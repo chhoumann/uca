@@ -146,7 +146,11 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 			if w.Cmd == nil {
 				w.res.Status = agents.StatusSkipped
 				w.res.Reason = w.Reason
-				if w.res.Reason == "" {
+				switch {
+				case ctx.Err() != nil:
+					// Detection was cut short, so its verdict means nothing.
+					w.res.Reason = agents.ReasonCanceled
+				case w.res.Reason == "":
 					w.res.Reason = agents.ReasonMissing
 				}
 			}
@@ -191,6 +195,7 @@ func preview(ctx context.Context, tasks []updateTask, env *detect.Env, opts opti
 			for _, w := range pending {
 				w.res.Status = agents.StatusDryRun
 				if w.res.After == "" {
+					w.res.TargetUnknown = true
 					w.res.After = w.res.Before
 				}
 				w.emit(events, agents.PhaseFinish)
@@ -375,8 +380,7 @@ func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env,
 	}, func() []string {
 		return r.Frame(rows, start, detected)
 	}, func() []string {
-		width, _ := r.Size()
-		return r.Table(rows, width-1, time.Now())
+		return r.Table(rows, r.LineWidth(), time.Now())
 	})
 	return results
 }
@@ -384,17 +388,42 @@ func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env,
 // toUIEvent adapts the orchestrator's updateEvent into the dashboard's flat
 // view-model so internal/ui need not depend on the result/options types.
 func toUIEvent(ev updateEvent) ui.Event {
-	return ui.Event{
+	out := ui.Event{
 		Index:    ev.Index,
 		Phase:    ev.Phase,
-		Status:   ev.Result.Status,
-		Reason:   ev.Result.Reason,
+		Status:   outcome(ev.Result),
 		Before:   ev.Result.Before,
 		After:    ev.Result.After,
 		Duration: ev.Result.Duration,
 		Time:     ev.Time,
 		Show:     ev.Show,
 	}
+	switch {
+	case ev.Result.TargetUnknown:
+		out.After = "latest"
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusManual:
+		out.Note = manualNote
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnknown:
+		out.After = "unknown"
+	}
+	return out
+}
+
+const manualNote = "no supported updater found"
+
+// outcome is the status shown to people. It splits cases that JSON lumps
+// together, and does not call an update done when the agent can no longer say
+// which version it is.
+func outcome(res result) agents.Status {
+	switch {
+	case res.Status == agents.StatusSkipped && res.Reason == agents.ReasonManualInstall:
+		return ui.StatusManual
+	case res.Reason == agents.ReasonCanceled:
+		return ui.StatusCanceled
+	case res.Status == agents.StatusUpdated && strings.TrimSpace(res.After) == "":
+		return ui.StatusUnknown
+	}
+	return res.Status
 }
 
 // canPrefetchVersion reports whether agent.VersionCmd is guaranteed to be the

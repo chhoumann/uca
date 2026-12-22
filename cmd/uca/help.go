@@ -38,58 +38,50 @@ func printHelp(w io.Writer, style ui.Style) {
 		}
 		names = append(names, name)
 	}
-	h := style.Bold
+	h := func(text string) string { return style.Paint(ui.Bold, text) }
 	fmt.Fprintf(w, `Update all your coding-agent CLIs with one command.
 
-%s
-  uca [options]
+%s uca [options]
 
 %s
-      --check               show which agents are outdated, change nothing
-  -n, --dry-run             show the commands that would run, change nothing
+      --check           show which agents are outdated, change nothing
+  -n, --dry-run         show the commands that would run, change nothing
 
 %s
-      --only LIST           only these agents, comma-separated
-      --skip LIST           every agent except these
-  -f, --force               run updates even when already at the latest version
+      --only LIST       only these agents, comma-separated
+      --skip LIST       every agent except these
+  -f, --force           run updates even when already at the latest version
 
 %s
-  -p, --parallel            update agents in parallel (default)
-      --serial              update agents one at a time
-      --safe                like --serial, unless --concurrency is set
-      --concurrency N       run at most N updates at once (default 0, no limit)
-      --timeout DURATION    stop an update after this long (default 15m, 0 off)
+  -p, --parallel        update agents in parallel (default)
+      --serial          update agents one at a time
+      --safe            one at a time, or N at a time with --concurrency N
+      --concurrency N   run at most N updates at once (default 0, no limit)
+      --timeout TIME    stop an update after this long (default 15m, 0 never)
 
 %s
-      --explain             also show how each agent was detected
-  -v, --verbose             show the output of every update command
-  -q, --quiet               print the summary only
-      --json                print machine-readable JSON
-      --version             print the version
-  -h, --help                print this help
+      --explain         also show how each agent was found
+  -v, --verbose         show the full output of every update command
+  -q, --quiet           print only failures and the summary
+      --json            print machine-readable JSON
+      --version         print the version
+  -h, --help            print this help
 
 %s
-  uca                       update everything that is installed
   uca --only claude,codex   update two agents
   uca -n --explain          preview the plan and how it was made
-  uca --check --json        feed a script or status bar
 
 %s
   %s
 
 %s
-  UCA_ONLY  UCA_SKIP  UCA_SERIAL  UCA_SAFE  UCA_CONCURRENCY  UCA_TIMEOUT
-                            defaults for the matching options
-  UCA_CONFIG                file that defines extra agents
-                            (default <user-config-dir>/uca/config.json)
-  NO_COLOR                  disable color
+  UCA_ONLY, UCA_SKIP, UCA_SERIAL, UCA_SAFE, UCA_CONCURRENCY, and UCA_TIMEOUT
+  set defaults for the matching options. UCA_CONFIG names the config file
+  (default <user-config-dir>/uca/config.json). NO_COLOR turns color off.
 
 %s
-  0    success
-  1    an update failed, or JSON could not be written
-  2    invalid option, argument, agent name, or config
-  10   --check found outdated agents
-  130  interrupted
-`, h("Usage"), h("Preview"), h("Select"), h("Run"), h("Output"), h("Examples"),
+  0 success, 1 an update failed, 2 bad option, config, or agent selection,
+  10 --check found outdated agents, 130 interrupted
+`, h("Usage:"), h("Preview"), h("Select"), h("Run"), h("Output"), h("Examples"),
 		h("Agents"), ui.Wrap(strings.Join(names, ", "), 2, helpWidth), h("Environment"), h("Exit codes"))
 }

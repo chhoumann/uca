@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/version"
@@ -28,16 +30,21 @@ const (
 	StatusUnknown  agents.Status = "unknown"
 )
 
-// SGR codes. Only palette colors that stay readable on both light and dark
-// themes are used: yellow washes out on white, blue disappears on black, and
-// bright black is invisible in Solarized. Text that must be read is left in the
-// terminal's own foreground color.
+// SGR codes. Yellow washes out on white, blue disappears on black, and bright
+// black is invisible in Solarized, so none of them is used. Text that must be
+// read stays in the terminal's own foreground color. Bold is never combined with
+// a color: many terminals then switch to the bright palette, which is pale on
+// white.
 const (
-	bold    = "1"
+	Bold    = "1"
 	Red     = "31"
 	Green   = "32"
 	Magenta = "35"
 	cyan    = "36"
+	// Quiet is for text that only matters when looked for. This is the one fixed
+	// gray that reads about equally well on white and on black (4.5:1 on both);
+	// SGR "faint" drops to about 3:1 on light themes.
+	Quiet = "38;5;243"
 )
 
 const frameInterval = 120 * time.Millisecond
@@ -46,16 +53,16 @@ const frameInterval = 120 * time.Millisecond
 type look struct{ glyph, ascii, label, color string }
 
 var looks = map[agents.Status]look{
-	agents.StatusPending:   {"·", ".", "pending", ""},
+	agents.StatusPending:   {"·", ".", "pending", Quiet},
 	agents.StatusUpdating:  {"", "", "updating", cyan},
 	agents.StatusUpdated:   {"✓", "+", "updated", Green},
-	agents.StatusUnchanged: {"=", "=", "unchanged", ""},
+	agents.StatusUnchanged: {"=", "=", "unchanged", Quiet},
 	agents.StatusFailed:    {"✗", "x", "failed", Red},
 	agents.StatusDryRun:    {"~", "~", "planned", Magenta},
 	StatusManual:           {"○", "o", "manual", ""},
 	StatusCanceled:         {"✗", "x", "canceled", Red},
 	StatusOutdated:         {"↑", "^", "outdated", Magenta},
-	StatusUpToDate:         {"=", "=", "up-to-date", ""},
+	StatusUpToDate:         {"=", "=", "up-to-date", Quiet},
 	StatusUnknown:          {"?", "?", "unknown", ""},
 }
 
@@ -77,7 +84,7 @@ type Event struct {
 	Index    int
 	Phase    string
 	Status   agents.Status
-	Reason   string
+	Note     string
 	Before   string
 	After    string
 	Duration time.Duration
@@ -98,47 +105,53 @@ func ApplyEvent(row *Row, ev Event) {
 		row.Start = ev.Time
 	case agents.PhaseFinish:
 		row.Status = ev.Status
-		row.Note = ""
+		row.Note = ev.Note
 		row.Duration = ev.Duration
-		switch {
-		case ev.Status == agents.StatusFailed && ev.Reason == agents.ReasonCanceled:
-			row.Status = StatusCanceled
-		case ev.Status == agents.StatusFailed:
-			row.Note = ev.Reason
-		case ev.Status == agents.StatusSkipped && ev.Reason == agents.ReasonManualInstall:
-			row.Status = StatusManual
-			row.Note = "no supported updater found"
-		}
 	}
 }
 
-// Style is what the terminal can display.
+// Style is what the terminal can display. The zero value is plain ASCII.
 type Style struct {
-	Color   bool
-	Unicode bool
+	Emphasis bool // bold; not a color, so NO_COLOR keeps it
+	Color    bool
+	Grays    bool // the 256-color palette, needed for Quiet
+	Unicode  bool
 }
 
 // DetectStyle reads terminal capabilities from the environment.
 func DetectStyle() Style {
-	return Style{Color: os.Getenv("NO_COLOR") == "" && !IsDumb(), Unicode: shouldUseUnicode()}
+	color := os.Getenv("NO_COLOR") == "" && !IsDumb()
+	return Style{
+		Emphasis: !IsDumb(),
+		Color:    color,
+		Grays:    color && (strings.Contains(os.Getenv("TERM"), "256color") || os.Getenv("COLORTERM") != ""),
+		Unicode:  shouldUseUnicode(),
+	}
 }
 
 // IsDumb reports whether the terminal understands no escape sequences at all.
 func IsDumb() bool {
 	t := strings.ToLower(os.Getenv("TERM"))
-	return t == "" || t == "dumb"
+	// Windows consoles do not set TERM.
+	return t == "dumb" || t == "" && runtime.GOOS != "windows"
 }
 
-// Paint wraps text in an SGR code when color is enabled.
+// Paint wraps text in an SGR code the terminal supports.
 func (s Style) Paint(code, text string) string {
-	if !s.Color || code == "" || text == "" {
+	enabled := s.Color
+	switch code {
+	case "":
+		enabled = false
+	case Bold:
+		enabled = s.Emphasis
+	case Quiet:
+		enabled = s.Grays
+	}
+	if !enabled || text == "" {
 		return text
 	}
 	return "\x1b[" + code + "m" + text + "\x1b[0m"
 }
-
-// Bold emphasizes text when styling is enabled.
-func (s Style) Bold(text string) string { return s.Paint(bold, text) }
 
 // Glyph returns the painted status glyph.
 func (s Style) Glyph(status agents.Status) string {
@@ -186,7 +199,7 @@ type span struct{ text, code string }
 func (s Style) fit(spans []span, width int) string {
 	total := 0
 	for i := range spans {
-		spans[i].text = sanitizeSingleLine(spans[i].text)
+		spans[i].text = singleLine(spans[i].text)
 		total += runewidth.StringWidth(spans[i].text)
 	}
 	tail := ""
@@ -207,16 +220,26 @@ func (s Style) fit(spans []span, width int) string {
 	return strings.TrimRight(b.String()+tail, " ")
 }
 
-// sanitizeSingleLine strips ANSI escapes and replaces control characters
-// (including tabs, CR, LF) with spaces so noisy agent output cannot wrap
-// lines or corrupt cursor-up redraw math.
-func sanitizeSingleLine(s string) string {
+// CleanText makes captured command output safe to print anywhere: no escape
+// sequences, no other control characters, and a carriage return, which would
+// overwrite the line, starts a new one instead.
+func CleanText(s string) string {
+	s = strings.ReplaceAll(version.StripANSI(s), "\r\n", "\n")
 	return strings.Map(func(ch rune) rune {
-		if ch < 0x20 || ch == 0x7f {
-			return ' '
+		switch {
+		case ch == '\r':
+			return '\n'
+		case ch != '\n' && ch != '\t' && unicode.IsControl(ch):
+			return -1
 		}
 		return ch
-	}, version.StripANSI(s))
+	}, s)
+}
+
+// singleLine is CleanText for a table cell: a newline or tab in agent output
+// would break the cursor math.
+func singleLine(s string) string {
+	return strings.NewReplacer("\n", " ", "\t", " ").Replace(CleanText(s))
 }
 
 // Table renders the visible rows with every column aligned: glyph, name,
@@ -224,21 +247,12 @@ func sanitizeSingleLine(s string) string {
 // frames hold still: names are measured across all rows, status and time reserve
 // their widest value up front, and the variable-width versions come last.
 func (s Style) Table(rows []Row, width int, now time.Time) []string {
-	nameW, beforeW, timeW := 0, 0, 0
-	labelW := len(looks[agents.StatusUnchanged].label)
+	nameW, timeW := 0, 0
+	labelW := len(looks[StatusUpToDate].label)
 	for _, row := range rows {
 		nameW = max(nameW, runewidth.StringWidth(row.Name))
-		if !row.Visible {
-			continue
-		}
-		labelW = max(labelW, len(looks[row.Status].label))
-		if row.Status == agents.StatusUpdating || rowElapsed(row, now) != "" {
+		if row.Visible && (row.Status == agents.StatusUpdating || row.Duration > 0) {
 			timeW = len("59.9s")
-		}
-		// Arrows line up for ordinary versions. One with a prerelease or commit
-		// suffix runs past them instead of pushing every arrow to the right.
-		if before, _ := versionPair(row); !strings.ContainsAny(before, "-+") {
-			beforeW = max(beforeW, runewidth.StringWidth(before))
 		}
 	}
 
@@ -254,45 +268,44 @@ func (s Style) Table(rows []Row, width int, now time.Time) []string {
 		}
 		spans := []span{
 			{glyph, lk.color}, {" ", ""},
-			{runewidth.FillRight(row.Name, nameW), bold}, {"  ", ""},
-			{runewidth.FillRight(lk.label, labelW), lk.color}, {"  ", ""},
+			{runewidth.FillRight(row.Name, nameW), Bold}, {"  ", ""},
+			{lk.label, lk.color}, {strings.Repeat(" ", labelW-len(lk.label)+2), ""},
 		}
 		if timeW > 0 {
-			spans = append(spans, span{fmt.Sprintf("%*s  ", timeW, rowElapsed(row, now)), ""})
+			spans = append(spans, span{fmt.Sprintf("%*s", timeW, rowElapsed(row, now)), Quiet}, span{"  ", ""})
 		}
-		before, after := versionPair(row)
-		if after == "" {
-			spans = append(spans, span{before, ""})
-		} else {
-			shared := sharedPrefix(before, after)
-			spans = append(spans, span{runewidth.FillRight(before, beforeW) + " -> " + after[:shared], ""}, span{after[shared:], lk.color})
+		from, to := version.Change(row.Before, row.After)
+		switch {
+		case from == to || to == "":
+			spans = append(spans, span{from, ""})
+		default:
+			if from == "" {
+				from = "unknown"
+			}
+			shared := sharedPrefix(from, to)
+			spans = append(spans, span{from, ""}, span{" -> ", Quiet}, span{to[:shared], ""}, span{to[shared:], lk.color})
 		}
 		if row.Note != "" {
-			spans = append(spans, span{"  " + row.Note, lk.color})
+			spans = append(spans, span{"  " + row.Note, Quiet})
 		}
 		lines = append(lines, s.fit(spans, width))
 	}
 	return lines
 }
 
+// rowElapsed is blank until a row starts, and a dash when it finished without
+// running anything.
 func rowElapsed(row Row, now time.Time) string {
-	if row.Status == agents.StatusUpdating {
+	switch row.Status {
+	case agents.StatusPending:
+		return ""
+	case agents.StatusUpdating:
 		return FormatElapsed(now.Sub(row.Start))
 	}
-	return FormatElapsed(row.Duration)
-}
-
-// versionPair returns the versions to show. after is empty when there is no
-// change to point at.
-func versionPair(row Row) (before, after string) {
-	before, after = version.Short(row.Before), version.Short(row.After)
-	switch {
-	case before == after || after == "":
-		return before, ""
-	case before == "":
-		return "unknown", after
+	if elapsed := FormatElapsed(row.Duration); elapsed != "" {
+		return elapsed
 	}
-	return before, after
+	return "-"
 }
 
 // sharedPrefix returns how many leading bytes of after repeat before, cut back
@@ -307,8 +320,8 @@ func sharedPrefix(before, after string) int {
 	return cut
 }
 
-// FormatElapsed renders a duration compactly. Anything that would print as
-// "0.0s" is blank: nothing ran.
+// FormatElapsed renders a duration in at most five cells. Anything that would
+// print as "0.0s" is blank: nothing ran.
 func FormatElapsed(d time.Duration) string {
 	switch {
 	case d < 50*time.Millisecond:
@@ -317,8 +330,11 @@ func FormatElapsed(d time.Duration) string {
 		return fmt.Sprintf("%.1fs", d.Seconds())
 	}
 	total := int(d.Round(time.Second).Seconds())
-	if total < 3600 {
+	switch {
+	case total < 600:
 		return fmt.Sprintf("%dm%02ds", total/60, total%60)
+	case total < 3600:
+		return fmt.Sprintf("%dm", total/60)
 	}
 	return fmt.Sprintf("%dh%02dm", total/3600, total/60%60)
 }
@@ -333,14 +349,15 @@ func (s Style) spinner(elapsed time.Duration) string {
 
 // Wrap breaks text at spaces so that it fits width when every line after the
 // first is indented by indent cells and the first starts at that same column.
+// Zero width means unlimited.
 func Wrap(text string, indent, width int) string {
 	var b strings.Builder
 	col := indent
-	for i, word := range strings.Fields(sanitizeSingleLine(text)) {
+	for i, word := range strings.Fields(singleLine(text)) {
 		w := runewidth.StringWidth(word)
 		switch {
 		case i == 0:
-		case col+1+w > width:
+		case width > 0 && col+1+w > width:
 			b.WriteString("\n" + strings.Repeat(" ", indent))
 			col = indent
 		default:
@@ -366,26 +383,37 @@ func NewRenderer(out *os.File) *Renderer {
 	return &Renderer{Style: DetectStyle(), Out: out}
 }
 
-// Size returns the live terminal size, so a resize mid-run is picked up by the
-// next frame. Height is 0 when unknown.
-func (r *Renderer) Size() (width, height int) {
-	if w, h, err := term.GetSize(int(r.Out.Fd())); err == nil && w > 0 {
-		return w, h
+// Width returns the live terminal width, so a resize mid-run is picked up by the
+// next frame.
+func (r *Renderer) Width() int {
+	if w, _, err := term.GetSize(int(r.Out.Fd())); err == nil && w > 0 {
+		return w
 	}
 	if w, err := strconv.Atoi(strings.TrimSpace(os.Getenv("COLUMNS"))); err == nil && w > 0 {
-		return w, 0
+		return w
 	}
-	return 80, 0
+	return 80
+}
+
+// LineWidth is the room for text in a redrawn line. Writing the last column
+// leaves the cursor in a pending-wrap state where erase-to-end-of-line would eat
+// the character just written.
+func (r *Renderer) LineWidth() int { return max(r.Width()-1, 1) }
+
+// height is 0 when unknown.
+func (r *Renderer) height() int {
+	_, h, err := term.GetSize(int(r.Out.Fd()))
+	if err != nil {
+		return 0
+	}
+	return h
 }
 
 // Frame builds one live frame: the table, then a status line that stays next to
 // the cursor.
 func (r *Renderer) Frame(rows []Row, start time.Time, detected int) []string {
 	now := time.Now()
-	width, height := r.Size()
-	// Writing the last column leaves the cursor in a pending-wrap state where
-	// erase-to-end-of-line would eat the character just written.
-	width--
+	width, height := r.LineWidth(), r.height()
 	done, visible := 0, 0
 	for _, row := range rows {
 		if row.Visible {
@@ -400,17 +428,17 @@ func (r *Renderer) Frame(rows []Row, start time.Time, detected int) []string {
 		progress = fmt.Sprintf("detecting %d/%d", detected, len(rows))
 	}
 	status := r.statusLine(progress, now.Sub(start), width)
-	if visible == 0 {
+	// The cursor cannot move above the top of the screen, so a frame taller than
+	// the terminal would leave a copy of itself in scrollback on every redraw.
+	// The gap, the status line, and the cursor's own line need three rows, and
+	// "+N more" a fourth.
+	if visible == 0 || height > 0 && height < 4 {
 		return []string{status}
 	}
 	table := r.Table(rows, width, now)
-	// The cursor cannot move above the top of the screen, so a frame taller than
-	// the terminal would leave a copy of itself in scrollback on every redraw.
-	// The cursor's own line below the frame, the gap, and the status line need
-	// three rows.
 	if room := height - 3; height > 0 && len(table) > room {
-		keep := max(room-1, 0)
-		table = append(table[:keep:keep], fmt.Sprintf("  +%d more", len(table)-keep))
+		more := fmt.Sprintf("  +%d more", len(table)-room+1)
+		table = append(table[:room-1:room-1], r.fit([]span{{more, Quiet}}, width))
 	}
 	return append(table, "", status)
 }
@@ -466,7 +494,6 @@ func (r *Renderer) Spin(text string, work func()) {
 	}()
 	start := time.Now()
 	Animate(r, done, func(struct{}) {}, func() []string {
-		width, _ := r.Size()
-		return []string{r.statusLine(text, time.Since(start), width-1)}
+		return []string{r.statusLine(text, time.Since(start), r.LineWidth())}
 	}, func() []string { return nil })
 }

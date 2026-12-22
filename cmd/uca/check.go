@@ -78,7 +78,12 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			if resolved.Cmd == nil {
 				res.State = checkMissing
 				res.Reason = resolved.Reason
-				if res.Reason == "" {
+				switch {
+				case ctx.Err() != nil:
+					// Detection was cut short, so its verdict means nothing.
+					res.State = checkUnknown
+					res.Reason = agents.ReasonCanceled
+				case res.Reason == "":
 					res.Reason = agents.ReasonMissing
 				}
 				results[i] = res
@@ -87,6 +92,9 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 			res.Latest = resolved.Latest(checkCtx, env)
 			res.Current = <-current
 			res.State = compareVersions(res.Current, res.Latest)
+			if res.State == checkUnknown && ctx.Err() != nil {
+				res.Reason = agents.ReasonCanceled
+			}
 			results[i] = res
 		})
 	}
@@ -125,7 +133,7 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			}
 			missing = append(missing, res.Agent.Name)
 		default: // unknown
-			detail = fmt.Sprintf("%s (latest unknown)", safeVersion(version.Short(res.Current)))
+			detail = fmt.Sprintf("unknown (%s)", safeVersion(version.Short(res.Current)))
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Quiet {

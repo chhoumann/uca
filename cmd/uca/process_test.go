@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -52,7 +53,7 @@ func fakeMachine(t *testing.T) string {
 		"npm":   fakeNpm("", []string{"@openai/codex"}, false, "0.179.0"),
 		"codex": "#!/bin/sh\necho codex-cli 0.178.1\n",
 		"amp":   "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0 ;; esac\n",
-		"droid": "#!/bin/sh\ncase \"$1\" in --version) echo 1.38.2 ;; update) echo downloading; echo 'Error: EACCES: permission denied, open droid'; echo '    at stack frame'; exit 3 ;; esac\n",
+		"droid": "#!/bin/sh\ncase \"$1\" in --version) echo 1.38.2 ;; update) printf 'downloading 10%%\\rdownloading 99%%\\r\\n\\033[33mnpm warn cleanup Failed to remove some directories\\033[0m\\n\\033[31mError: EACCES: permission denied, open droid\\n    at stack frame\\n'; exit 3 ;; esac\n",
 	})
 	marker := filepath.Join(dir, "claude-updated")
 	writeExec(t, dir, "claude", "#!/bin/sh\ncase \"$1\" in\n"+
@@ -108,30 +109,46 @@ func TestExitCodes(t *testing.T) {
 }
 
 func TestInterruptExits130(t *testing.T) {
-	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
-		t.Run(sig.String(), func(t *testing.T) {
-			started := filepath.Join(t.TempDir(), "started")
-			fakePathEnv(t, map[string]string{
-				"claude": "#!/bin/sh\ncase \"$1\" in --version) echo 1.0.0 ;; update) : > '" + started + "'; exec /bin/sleep 60 ;; esac\n",
-			})
-			cmd := ucaCommand("--only claude")
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			for deadline := time.Now().Add(20 * time.Second); !fileExists(started); time.Sleep(5 * time.Millisecond) {
-				if time.Now().After(deadline) {
-					_ = cmd.Process.Kill()
-					t.Fatal("update never started")
+	// The fake agent blocks in whichever command the mode runs, and says so.
+	for args, blocksIn := range map[string]string{"--only claude": "update", "--check --only claude": "--version"} {
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			t.Run(args+" "+sig.String(), func(t *testing.T) {
+				fakeMachine(t)
+				started := blockingClaude(t, blocksIn)
+				cmd := ucaCommand(args)
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
 				}
-			}
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatal(err)
-			}
-			_ = cmd.Wait()
-			if code := cmd.ProcessState.ExitCode(); code != 130 {
-				t.Fatalf("exit code = %d, want 130", code)
-			}
-		})
+				signalOnce(t, cmd, started, sig)
+				_ = cmd.Wait()
+				if code := cmd.ProcessState.ExitCode(); code != 130 {
+					t.Fatalf("exit code = %d, want 130", code)
+				}
+			})
+		}
+	}
+}
+
+// blockingClaude replaces the fake claude with one that hangs in the given
+// subcommand after creating the returned file.
+func blockingClaude(t *testing.T, subcommand string) (started string) {
+	t.Helper()
+	started = filepath.Join(t.TempDir(), "started")
+	writeExec(t, os.Getenv("PATH"), "claude", "#!/bin/sh\ncase \"$1\" in "+
+		subcommand+") : > '"+started+"'; exec /bin/sleep 60 ;; --version) echo 1.0.0 ;; esac\n")
+	return started
+}
+
+func signalOnce(t *testing.T, cmd *exec.Cmd, started string, sig os.Signal) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !fileExists(started); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("the fake agent never started")
+		}
+	}
+	if err := cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -140,24 +157,58 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+var (
+	timeRe     = regexp.MustCompile(` \(\d+\.\ds\)`)
+	controlsRe = regexp.MustCompile(`[^\n\t\x20-\x7e]`)
+)
+
 func TestPipedOutput(t *testing.T) {
 	fakeMachine(t)
 	_, out, _ := runUCA(t, "--only claude,amp,droid,pi")
-	if strings.ContainsAny(out, "\x1b\r") {
-		t.Fatalf("piped output contains terminal control characters: %q", out)
+	want := `amp: unchanged 1.0.0
+claude: updated 2.1.353 -> 2.1.354
+droid: failed (permission) 1.38.2
+pi: skipped (missing)
+
+x droid failed: permission
+  cause    Error: EACCES: permission denied, open droid
+  hint     make the install directory writable by your user, or reinstall the agent without sudo
+  command  droid update
+  log      uca -v --only droid
+
+updated: claude
+unchanged: amp
+skipped (missing): pi
+failed: droid
+`
+	if got := timeRe.ReplaceAllString(out, ""); got != want {
+		t.Fatalf("piped output =\n%s\nwant\n%s", got, want)
 	}
-	for _, want := range []string{
-		"claude: 2.1.353 -> 2.1.354 (",
-		"amp: unchanged 1.0.0 (0s)\n",
-		"droid: failed (permission) 1.38.2 (0s)\n",
-		"pi: skipped (missing)\n",
-		// Nobody is there to rerun a cron job with -v, so the log is complete.
-		"==> droid\ndownloading\nError: EACCES: permission denied, open droid\n    at stack frame\n",
-		"updated: claude\nunchanged: amp\nskipped (missing): pi\nfailed: droid\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("piped output is missing %q; got:\n%s", want, out)
-		}
+}
+
+// The fake droid prints color, an unterminated style, and carriage returns.
+// None of it may reach a pipe, in any mode that shows command output.
+func TestPipedVerboseLogIsCompleteAndClean(t *testing.T) {
+	fakeMachine(t)
+	_, out, errOut := runUCA(t, "-v --only claude,droid")
+	if bad := controlsRe.FindString(out + errOut); bad != "" {
+		t.Fatalf("piped output contains %q: %q", bad, out+errOut)
+	}
+	log := "==> droid\ndownloading 10%\ndownloading 99%\nnpm warn cleanup Failed to remove some directories\nError: EACCES: permission denied, open droid\n    at stack frame\n"
+	if !strings.Contains(out, log) {
+		t.Fatalf("-v did not print the whole log:\n%s\nwant it to contain\n%s", out, log)
+	}
+}
+
+// An update that leaves the agent unable to report a version must not be shown
+// as a plain success at the old version.
+func TestUnreadableVersionAfterUpdate(t *testing.T) {
+	dir := fakeMachine(t)
+	broken := filepath.Join(dir, "broken")
+	writeExec(t, dir, "amp", "#!/bin/sh\ncase \"$1\" in --version) [ -e '"+broken+"' ] && exit 1; echo 1.0.0 ;; update) : > '"+broken+"' ;; esac\n")
+	code, out, _ := runUCA(t, "--only amp")
+	if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != "amp: unknown 1.0.0 -> unknown\nunknown: amp\n" {
+		t.Fatalf("exit %d, output %q", code, got)
 	}
 }
 

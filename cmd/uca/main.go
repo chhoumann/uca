@@ -58,8 +58,11 @@ type result struct {
 	// may be the batch it was retried from), the output line that names the
 	// problem, and what to do about it. JSON carries the hint in Explain.
 	FailedCmd string
-	Cause     string
-	Hint      string
+	// TargetUnknown marks a dry run whose latest version could not be looked up.
+	// After then repeats Before, which JSON has always reported.
+	TargetUnknown bool
+	Cause         string
+	Hint          string
 }
 
 var buildVersion = "dev"
@@ -171,7 +174,7 @@ func main() {
 		newReport(ctx, opts, unknown).update(results, time.Since(start))
 	default:
 		printResults(results, opts)
-		printLogs(results, opts)
+		report{out: os.Stdout, opts: opts}.plainDetails(results)
 		printSummary(results, unknown)
 	}
 

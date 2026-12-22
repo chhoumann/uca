@@ -222,3 +222,17 @@ func TestShort(t *testing.T) {
 		}
 	}
 }
+
+func TestChange(t *testing.T) {
+	for _, tc := range []struct{ before, after, from, to string }{
+		{"2.1.353 (Claude Code)", "2.1.354 (Claude Code)", "2.1.353", "2.1.354"},
+		{"0.1.0 [stable]", "0.1.0", "0.1.0", "0.1.0"},
+		{"1.0.0", "", "1.0.0", ""},
+		// Only the secondary version moved: hiding it would show "1.0.0" as updated.
+		{"1.0.0 (node 24.1.0)", "1.0.0 (node 24.2.0)", "1.0.0 (node 24.1.0)", "1.0.0 (node 24.2.0)"},
+	} {
+		if from, to := Change(tc.before, tc.after); from != tc.from || to != tc.to {
+			t.Errorf("Change(%q, %q) = %q, %q, want %q, %q", tc.before, tc.after, from, to, tc.from, tc.to)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/version"
 )
 
@@ -101,32 +102,32 @@ func dryRunPlanLines(results []result) []string {
 	return lines
 }
 
+// formatResult renders one agent as "name: status versions (time)".
 func formatResult(res result) string {
-	name := res.Agent.Name
-	ran := fmt.Sprintf("%s (%s)", versionChange(res.Before, res.After), fmtDuration(res.Duration))
+	line := res.Agent.Name + ": " + string(outcome(res))
 	switch res.Status {
-	case agents.StatusSkipped:
-		return fmt.Sprintf("%s: skipped (%s)", name, res.Reason)
-	case agents.StatusFailed:
-		return fmt.Sprintf("%s: failed (%s) %s", name, res.Reason, ran)
 	case agents.StatusDryRun:
-		return fmt.Sprintf("%s: %s", name, res.UpdateCmd)
-	case agents.StatusUpdated:
-		return fmt.Sprintf("%s: %s", name, ran)
-	case agents.StatusUnchanged:
-		return fmt.Sprintf("%s: unchanged %s", name, ran)
-	default:
-		return fmt.Sprintf("%s: unknown", name)
+		return fmt.Sprintf("%s: %s", res.Agent.Name, res.UpdateCmd)
+	case agents.StatusSkipped, agents.StatusFailed:
+		line = fmt.Sprintf("%s: %s (%s)", res.Agent.Name, res.Status, res.Reason)
 	}
+	if res.Status == agents.StatusSkipped {
+		return line
+	}
+	line += " " + versionChange(res.Before, res.After)
+	if took := ui.FormatElapsed(res.Duration); took != "" {
+		line += " (" + took + ")"
+	}
+	return line
 }
 
 // versionChange renders "before -> after", or one version when nothing moved.
 func versionChange(before, after string) string {
-	before, after = safeVersion(version.Short(before)), safeVersion(version.Short(after))
-	if before == after {
-		return before
+	from, to := version.Change(before, after)
+	if from == to {
+		return safeVersion(from)
 	}
-	return before + " -> " + after
+	return safeVersion(from) + " -> " + safeVersion(to)
 }
 
 func formatExplain(res result) string {
@@ -194,48 +195,6 @@ func writeJSON(report any) error {
 	return enc.Encode(report)
 }
 
-func printLogs(results []result, opts options) {
-	if opts.DryRun {
-		return
-	}
-	type logGroup struct {
-		names []string
-		log   string
-	}
-	groups := map[string]*logGroup{}
-	order := []string{}
-
-	for _, res := range results {
-		showVerbose := opts.Verbose && (res.Status == agents.StatusUpdated || (res.Status == agents.StatusUnchanged && strings.TrimSpace(res.Log) != ""))
-		if res.Status != agents.StatusFailed && !showVerbose {
-			continue
-		}
-		key := res.UpdateCmd + "\n" + string(res.Status) + "\n" + res.Log
-		group := groups[key]
-		if group == nil {
-			group = &logGroup{log: res.Log}
-			groups[key] = group
-			order = append(order, key)
-		}
-		group.names = append(group.names, res.Agent.Name)
-	}
-
-	for _, key := range order {
-		group := groups[key]
-		printLog(strings.Join(group.names, ", "), group.log)
-	}
-}
-
-func printLog(agentName, log string) {
-	fmt.Fprintf(os.Stdout, "==> %s\n", agentName)
-	trimmed := strings.TrimSpace(log)
-	if trimmed == "" {
-		fmt.Fprintln(os.Stdout, "(no output)")
-		return
-	}
-	fmt.Fprintln(os.Stdout, trimmed)
-}
-
 func printSummary(results []result, unknown []string) {
 	planned := []string{}
 	updated := []string{}
@@ -243,20 +202,28 @@ func printSummary(results []result, unknown []string) {
 	skippedMissing := []string{}
 	skippedCode := []string{}
 	skippedManual := []string{}
+	skippedCanceled := []string{}
 	failed := []string{}
+	unreadable := []string{}
 
 	for _, res := range results {
 		switch res.Status {
 		case agents.StatusDryRun:
 			planned = append(planned, res.Agent.Name)
 		case agents.StatusUpdated:
-			updated = append(updated, res.Agent.Name)
+			if outcome(res) == ui.StatusUnknown {
+				unreadable = append(unreadable, res.Agent.Name)
+			} else {
+				updated = append(updated, res.Agent.Name)
+			}
 		case agents.StatusUnchanged:
 			unchanged = append(unchanged, res.Agent.Name)
 		case agents.StatusSkipped:
 			switch res.Reason {
 			case agents.ReasonMissingCode:
 				skippedCode = append(skippedCode, res.Agent.Name)
+			case agents.ReasonCanceled:
+				skippedCanceled = append(skippedCanceled, res.Agent.Name)
 			case agents.ReasonManualInstall:
 				skippedManual = append(skippedManual, res.Agent.Name)
 			default:
@@ -269,10 +236,12 @@ func printSummary(results []result, unknown []string) {
 
 	printSummaryLine("dry-run", planned)
 	printSummaryLine("updated", updated)
+	printSummaryLine("unknown", unreadable)
 	printSummaryLine("unchanged", unchanged)
 	printSummaryLine("skipped (missing)", skippedMissing)
 	printSummaryLine("skipped (missing vscode)", skippedCode)
 	printSummaryLine("skipped (manual install)", skippedManual)
+	printSummaryLine("skipped (canceled)", skippedCanceled)
 	if len(unknown) > 0 {
 		printSummaryLine("skipped (unknown)", unknown)
 	}
@@ -293,11 +262,6 @@ func safeVersion(v string) string {
 		return "unknown"
 	}
 	return v
-}
-
-func fmtDuration(d time.Duration) string {
-	seconds := int(d.Round(time.Second).Seconds())
-	return fmt.Sprintf("%ds", seconds)
 }
 
 func hasFailures(results []result) bool {

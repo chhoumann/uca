@@ -5,8 +5,12 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,7 +30,8 @@ type screen struct {
 	overwritten   string
 	cursorHidden  bool
 	sgr           bool // a color or weight is active
-	sawSGR        bool
+	sgrCodes      map[string]bool
+	hides, shows  int
 	drawn         strings.Builder // every line ever completed, in order
 }
 
@@ -117,13 +122,18 @@ func (s *screen) escape(private, params, final string) {
 		s.lines[s.row] = ""
 		s.overwritten = ""
 	case "m":
-		s.sawSGR = true
+		s.sgrCodes[params] = true
 		s.sgr = params != "0"
 	case "?l", "?h":
 		if params != "25" {
 			s.t.Fatalf("unexpected private mode %s", params)
 		}
 		s.cursorHidden = final == "l"
+		if s.cursorHidden {
+			s.hides++
+		} else {
+			s.shows++
+		}
 	default:
 		s.t.Fatalf("unexpected escape sequence ESC[%s%s%s", private, params, final)
 	}
@@ -131,6 +141,14 @@ func (s *screen) escape(private, params, final string) {
 
 // runOnTerminal runs uca on a pty and returns the resulting screen.
 func runOnTerminal(t *testing.T, args string, width, height int) *screen {
+	t.Helper()
+	s, _ := interactOnTerminal(t, args, width, height, nil)
+	return s
+}
+
+// interactOnTerminal also lets the test act on the running process, and returns
+// its exit code.
+func interactOnTerminal(t *testing.T, args string, width, height int, act func(*exec.Cmd)) (*screen, int) {
 	t.Helper()
 	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
@@ -160,13 +178,15 @@ func runOnTerminal(t *testing.T, args string, width, height int) *screen {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = cmd.Wait() }()
-
+	if act != nil {
+		act(cmd)
+	}
 	// Reading ends with EIO when uca exits and the last tty handle closes.
 	output, _ := io.ReadAll(ptmx)
-	s := &screen{t: t, width: width, height: height, lines: []string{""}}
+	s := &screen{t: t, width: width, height: height, lines: []string{""}, sgrCodes: map[string]bool{}}
 	s.write(strings.ReplaceAll(string(output), "\r\n", "\n"))
-	return s
+	_ = cmd.Wait()
+	return s, cmd.ProcessState.ExitCode()
 }
 
 func (s *screen) String() string { return strings.Join(s.lines, "\n") }
@@ -187,9 +207,9 @@ func TestTerminalUpdate(t *testing.T) {
 				return
 			}
 			got := timesRe.ReplaceAllString(s.String(), "")
-			want := `= amp     unchanged  1.0.0
-✓ claude  updated    2.1.353 -> 2.1.354
-✗ droid   failed     1.38.2  permission
+			want := `= amp     unchanged   1.0.0
+✓ claude  updated     2.1.353 -> 2.1.354
+✗ droid   failed      1.38.2
 
 ✗ droid failed: permission
   cause    Error: EACCES: permission denied, open droid
@@ -202,7 +222,7 @@ func TestTerminalUpdate(t *testing.T) {
 }
 
 // timesRe matches the elapsed column, blank for a command too fast to time.
-var timesRe = regexp.MustCompile(`(?m) (?:\d\.\ds| {4})  \b`)
+var timesRe = regexp.MustCompile(`(?m) (?:\d\.\ds|   -)  \b`)
 
 func TestTerminalShorterThanTable(t *testing.T) {
 	fakeMachine(t)
@@ -218,15 +238,45 @@ func TestTerminalNoColor(t *testing.T) {
 	fakeMachine(t)
 	for _, args := range []string{"--only claude,droid", "--check", "--dry-run --explain", "--help"} {
 		t.Run(args, func(t *testing.T) {
-			t.Setenv("NO_COLOR", "")
-			if s := runOnTerminal(t, args, 80, 24); !s.sawSGR {
-				t.Error("no styling without NO_COLOR; the check below would prove nothing")
-			}
 			t.Setenv("NO_COLOR", "1")
-			if s := runOnTerminal(t, args, 80, 24); s.sawSGR {
-				t.Error("NO_COLOR output contains styling")
+			s := runOnTerminal(t, args, 80, 24)
+			if codes := slices.Sorted(maps.Keys(s.sgrCodes)); !slices.Equal(codes, []string{"0", "1"}) {
+				t.Errorf("NO_COLOR should leave only bold, got SGR codes %q", codes)
 			}
 		})
+	}
+}
+
+// Interrupting must put the cursor back and replace the live frame, both while
+// updating and while checking.
+func TestTerminalInterruptRestoresCursor(t *testing.T) {
+	for args, blocksIn := range map[string]string{"--only claude": "update", "--check --only claude": "--version"} {
+		t.Run(args, func(t *testing.T) {
+			fakeMachine(t)
+			started := blockingClaude(t, blocksIn)
+			s, code := interactOnTerminal(t, args, 80, 24, func(cmd *exec.Cmd) {
+				signalOnce(t, cmd, started, os.Interrupt)
+			})
+			if code != 130 {
+				t.Errorf("exit code = %d, want 130", code)
+			}
+			if s.hides != 1 || s.shows != 1 || s.cursorHidden {
+				t.Errorf("cursor hidden %d and shown %d times", s.hides, s.shows)
+			}
+			if !strings.Contains(s.String(), "Interrupted: ") || strings.Contains(s.String(), "done") || strings.Contains(s.String(), "checking") || strings.Contains(s.String(), "unknown") {
+				t.Errorf("final screen still shows the live frame:\n%s", s)
+			}
+		})
+	}
+}
+
+func TestTerminalUnreadableVersionIsNotGreen(t *testing.T) {
+	dir := fakeMachine(t)
+	broken := filepath.Join(dir, "broken")
+	writeExec(t, dir, "amp", "#!/bin/sh\ncase \"$1\" in --version) [ -e '"+broken+"' ] && exit 1; echo 1.0.0 ;; update) : > '"+broken+"' ;; esac\n")
+	s := runOnTerminal(t, "--only amp", 80, 24)
+	if !regexp.MustCompile(`(?m)^\? amp  unknown +\S+  1\.0\.0 -> unknown$`).MatchString(s.String()) || s.sgrCodes["32"] {
+		t.Fatalf("screen (green used: %v) =\n%s", s.sgrCodes["32"], s)
 	}
 }
 
@@ -234,7 +284,7 @@ func TestDumbTerminalGetsPlainLines(t *testing.T) {
 	fakeMachine(t)
 	t.Setenv("TERM", "dumb")
 	s := runOnTerminal(t, "--only amp", 80, 24)
-	if got := s.String(); !strings.HasPrefix(got, "amp: unchanged 1.0.0 (") {
+	if got := s.String(); !strings.HasPrefix(got, "amp: unchanged 1.0.0") {
 		t.Fatalf("dumb terminal output = %q", got)
 	}
 }
@@ -242,7 +292,7 @@ func TestDumbTerminalGetsPlainLines(t *testing.T) {
 func TestTerminalDryRunPrintsCommands(t *testing.T) {
 	fakeMachine(t)
 	s := runOnTerminal(t, "--dry-run --only claude,codex", 80, 24)
-	if !strings.Contains(s.String(), "Would run\n  claude update\n  npm install -g @openai/codex@latest\n") {
+	if !strings.Contains(s.String(), "Would run\n  claude  claude update\n  codex   npm install -g @openai/codex@latest\n") {
 		t.Fatalf("dry run did not print its commands:\n%s", s)
 	}
 }
