@@ -1,12 +1,13 @@
-// Package ui renders the live terminal dashboard. It owns a flat view-model
-// (Row/Event) so it never depends on the orchestrator's result/options types;
-// the caller adapts its events into ui.Event. Everything here is presentation:
-// the renderers are pure string functions over Row, and Renderer is the only
-// piece that touches the terminal.
+// Package ui renders uca's terminal output: the live dashboard and the styles
+// shared with the static report printed below it. It owns a flat view-model
+// (Row/Event) so it never depends on the orchestrator's result/options types.
+// Lines are built from styled spans and measured before any escape sequence is
+// added; Renderer is the only piece that moves the cursor.
 package ui
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -18,16 +19,53 @@ import (
 	"golang.org/x/term"
 )
 
-const statusManual agents.Status = "manual"
+// Display-only states. Everything else uses the shared agents.Status values.
+const (
+	StatusManual   agents.Status = "manual"
+	StatusCanceled agents.Status = "canceled"
+	StatusOutdated agents.Status = "outdated"
+	StatusUpToDate agents.Status = "up-to-date"
+	StatusUnknown  agents.Status = "unknown"
+)
 
-// Row is one agent's line in the dashboard.
+// SGR codes. Only palette colors that stay readable on both light and dark
+// themes are used: yellow washes out on white, blue disappears on black, and
+// bright black is invisible in Solarized. Text that must be read is left in the
+// terminal's own foreground color.
+const (
+	bold    = "1"
+	Red     = "31"
+	Green   = "32"
+	Magenta = "35"
+	cyan    = "36"
+)
+
+const frameInterval = 120 * time.Millisecond
+
+// look is how one status appears: glyph, ASCII fallback, word, and color.
+type look struct{ glyph, ascii, label, color string }
+
+var looks = map[agents.Status]look{
+	agents.StatusPending:   {"·", ".", "pending", ""},
+	agents.StatusUpdating:  {"", "", "updating", cyan},
+	agents.StatusUpdated:   {"✓", "+", "updated", Green},
+	agents.StatusUnchanged: {"=", "=", "unchanged", ""},
+	agents.StatusFailed:    {"✗", "x", "failed", Red},
+	agents.StatusDryRun:    {"~", "~", "planned", Magenta},
+	StatusManual:           {"○", "o", "manual", ""},
+	StatusCanceled:         {"✗", "x", "canceled", Red},
+	StatusOutdated:         {"↑", "^", "outdated", Magenta},
+	StatusUpToDate:         {"=", "=", "up-to-date", ""},
+	StatusUnknown:          {"?", "?", "unknown", ""},
+}
+
+// Row is one agent's line in a table.
 type Row struct {
 	Name     string
 	Status   agents.Status
 	Before   string
 	After    string
-	Reason   string
-	Method   agents.Kind
+	Note     string
 	Start    time.Time
 	Duration time.Duration
 	Visible  bool
@@ -40,7 +78,6 @@ type Event struct {
 	Phase    string
 	Status   agents.Status
 	Reason   string
-	Method   agents.Kind
 	Before   string
 	After    string
 	Duration time.Duration
@@ -48,71 +85,78 @@ type Event struct {
 	Show     bool
 }
 
-// Renderer draws frames to a terminal, tracking how many lines the last frame
-// occupied so it can redraw in place.
-type Renderer struct {
-	Out        *os.File
-	lastLines  int
-	UseColor   bool
-	UseUnicode bool
-	Width      int
-	DryRun     bool
-}
-
-// NewRenderer builds a Renderer with capabilities detected from the environment.
-func NewRenderer(out *os.File) *Renderer {
-	return &Renderer{
-		Out:        out,
-		UseColor:   shouldUseColor(),
-		UseUnicode: shouldUseUnicode(),
-		Width:      termWidth(out),
+// ApplyEvent folds an event into a row's display state.
+func ApplyEvent(row *Row, ev Event) {
+	row.Before = ev.Before
+	row.After = ev.After
+	switch ev.Phase {
+	case agents.PhaseDetect:
+		row.Visible = ev.Show
+		row.Status = agents.StatusPending
+	case agents.PhaseStart:
+		row.Status = agents.StatusUpdating
+		row.Start = ev.Time
+	case agents.PhaseFinish:
+		row.Status = ev.Status
+		row.Note = ""
+		row.Duration = ev.Duration
+		switch {
+		case ev.Status == agents.StatusFailed && ev.Reason == agents.ReasonCanceled:
+			row.Status = StatusCanceled
+		case ev.Status == agents.StatusFailed:
+			row.Note = ev.Reason
+		case ev.Status == agents.StatusSkipped && ev.Reason == agents.ReasonManualInstall:
+			row.Status = StatusManual
+			row.Note = "no supported updater found"
+		}
 	}
 }
 
-// Draw redraws the frame in place over the previous one.
-func (r *Renderer) Draw(content string) {
-	if r.lastLines > 0 {
-		fmt.Fprintf(r.Out, "\x1b[%dA", r.lastLines)
-	}
-	fmt.Fprint(r.Out, "\x1b[0G\x1b[0J")
-	fmt.Fprint(r.Out, content)
-	r.lastLines = countLines(content)
+// Style is what the terminal can display.
+type Style struct {
+	Color   bool
+	Unicode bool
 }
 
-func countLines(s string) int {
-	if s == "" {
-		return 0
-	}
-	lines := strings.Count(s, "\n")
-	if !strings.HasSuffix(s, "\n") {
-		lines++
-	}
-	return lines
+// DetectStyle reads terminal capabilities from the environment.
+func DetectStyle() Style {
+	return Style{Color: os.Getenv("NO_COLOR") == "" && !IsDumb(), Unicode: shouldUseUnicode()}
 }
 
-// HideCursor hides the terminal cursor for the duration of a live render.
-func (r *Renderer) HideCursor() {
-	if r.Out != nil {
-		fmt.Fprint(r.Out, "\x1b[?25l")
-	}
-}
-
-// ShowCursor restores the terminal cursor after a live render.
-func (r *Renderer) ShowCursor() {
-	if r.Out != nil {
-		fmt.Fprint(r.Out, "\x1b[?25h")
-	}
-}
-
-func shouldUseColor() bool {
-	if os.Getenv("NO_COLOR") != "" {
-		return false
-	}
+// IsDumb reports whether the terminal understands no escape sequences at all.
+func IsDumb() bool {
 	t := strings.ToLower(os.Getenv("TERM"))
-	if t == "" || t == "dumb" {
-		return false
+	return t == "" || t == "dumb"
+}
+
+// Paint wraps text in an SGR code when color is enabled.
+func (s Style) Paint(code, text string) string {
+	if !s.Color || code == "" || text == "" {
+		return text
 	}
-	return true
+	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+// Bold emphasizes text when styling is enabled.
+func (s Style) Bold(text string) string { return s.Paint(bold, text) }
+
+// Glyph returns the painted status glyph.
+func (s Style) Glyph(status agents.Status) string {
+	return s.Paint(looks[status].color, s.glyph(status))
+}
+
+func (s Style) glyph(status agents.Status) string {
+	if s.Unicode {
+		return looks[status].glyph
+	}
+	return looks[status].ascii
+}
+
+func (s Style) ellipsis() string {
+	if s.Unicode {
+		return "…"
+	}
+	return "..."
 }
 
 func shouldUseUnicode() bool {
@@ -133,366 +177,296 @@ func shouldUseUnicode() bool {
 	return strings.Contains(locale, "UTF-8") || strings.Contains(locale, "UTF8")
 }
 
-func termWidth(out *os.File) int {
-	if out == nil {
-		return 80
+// span is a run of text sharing one SGR code.
+type span struct{ text, code string }
+
+// fit joins spans into one line of at most width cells, ending in an ellipsis
+// when something had to be cut. Escape sequences are added after measuring, so
+// truncation can never split one. Zero width means unlimited.
+func (s Style) fit(spans []span, width int) string {
+	total := 0
+	for i := range spans {
+		spans[i].text = sanitizeSingleLine(spans[i].text)
+		total += runewidth.StringWidth(spans[i].text)
 	}
-	width, _, err := term.GetSize(int(out.Fd()))
-	if err == nil && width > 0 {
-		return width
+	tail := ""
+	room := total
+	if width > 0 && total > width {
+		tail = runewidth.Truncate(s.ellipsis(), width, "")
+		room = width - runewidth.StringWidth(tail)
 	}
-	if cols := strings.TrimSpace(os.Getenv("COLUMNS")); cols != "" {
-		if val, err := strconv.Atoi(cols); err == nil && val > 0 {
-			return val
+	var b strings.Builder
+	for _, sp := range spans {
+		text := runewidth.Truncate(sp.text, room, "")
+		room -= runewidth.StringWidth(text)
+		b.WriteString(s.Paint(sp.code, text))
+		if text != sp.text {
+			break
 		}
 	}
-	return 80
-}
-
-// ApplyEvent folds an event into a row's display state.
-func ApplyEvent(row *Row, ev Event) {
-	switch ev.Phase {
-	case agents.PhaseDetect:
-		row.Visible = ev.Show
-		row.Status = agents.StatusPending
-		row.Reason = ev.Reason
-		row.Method = ev.Method
-		row.Before = ev.Before
-		if ev.Status == agents.StatusSkipped && ev.Reason == agents.ReasonManualInstall {
-			row.Status = agents.StatusSkipped
-		}
-	case agents.PhaseStart:
-		row.Status = agents.StatusUpdating
-		row.Before = ev.Before
-		row.After = ev.After
-		row.Method = ev.Method
-		row.Start = ev.Time
-	case agents.PhaseFinish:
-		row.Status = ev.Status
-		row.Before = ev.Before
-		row.After = ev.After
-		row.Reason = ev.Reason
-		row.Method = ev.Method
-		row.Duration = ev.Duration
-	}
-}
-
-// RenderFrame builds one dashboard frame: a boot line until the first visible
-// row is detected, then the full dashboard.
-func (r *Renderer) RenderFrame(rows []Row, nameWidth int, start time.Time, explain bool, detected, total int) string {
-	if detected < total {
-		for _, row := range rows {
-			if row.Visible {
-				return r.renderDashboard(rows, nameWidth, start, explain, detected, total)
-			}
-		}
-		return r.renderBoot(start, detected, total)
-	}
-	return r.renderDashboard(rows, nameWidth, start, explain, detected, total)
-}
-
-func (r *Renderer) renderDashboard(rows []Row, nameWidth int, start time.Time, explain bool, detected, total int) string {
-	completed := 0
-	planned := 0
-	updated := 0
-	unchanged := 0
-	failed := 0
-	visibleRows := make([]Row, 0, len(rows))
-	for _, row := range rows {
-		if !row.Visible {
-			continue
-		}
-		visibleRows = append(visibleRows, row)
-		switch row.Status {
-		case agents.StatusPending, agents.StatusUpdating:
-			continue
-		case agents.StatusDryRun:
-			planned++
-		case agents.StatusUpdated:
-			updated++
-		case agents.StatusUnchanged:
-			unchanged++
-		case agents.StatusFailed:
-			failed++
-		}
-		completed++
-	}
-	counts := fmt.Sprintf("ok:%d same:%d fail:%d", updated, unchanged, failed)
-	preview := r.DryRun || planned > 0
-	if preview {
-		counts = fmt.Sprintf("dry-run:%d same:%d", planned, unchanged)
-	}
-	header := fmt.Sprintf("uca  %s  %d/%d  %s  %s", spinnerGlyph(time.Since(start), r.UseUnicode), completed, len(visibleRows), counts, fmtElapsed(time.Since(start)))
-	if width := r.effectiveWidth(); preview && width > 0 && runewidth.StringWidth(header) > width {
-		header = counts
-	}
-	// Only advertise detection progress while it is genuinely ongoing. Once any
-	// row has finished, a lingering "detecting" suffix is misleading (this shows
-	// up in dry-run, where detect and finish events are emitted back-to-back).
-	if detected < total && completed == 0 {
-		header = fmt.Sprintf("%s  detecting %d/%d", header, detected, total)
-	}
-	lines := make([]string, 0, len(visibleRows)+2)
-	lines = append(lines, r.fitLine(header), "")
-	for _, row := range visibleRows {
-		lines = append(lines, r.formatRow(row, nameWidth, explain))
-	}
-	return strings.Join(lines, "\n") + "\n"
-}
-
-func (r *Renderer) renderBoot(start time.Time, detected, total int) string {
-	header := fmt.Sprintf("uca  %s  detecting %d/%d  %s", spinnerGlyph(time.Since(start), r.UseUnicode), detected, total, fmtElapsed(time.Since(start)))
-	return r.fitLine(header) + "\n"
-}
-
-func spinnerGlyph(elapsed time.Duration, unicode bool) string {
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	frames := []string{"-", "\\", "|", "/"}
-	if unicode {
-		frames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	}
-	index := int(elapsed/(120*time.Millisecond)) % len(frames)
-	return frames[index]
-}
-
-// arrow and ellipsis pick the separator glyphs for the renderer's charset, so
-// a non-UTF-8 terminal never gets a stray unicode glyph.
-func (r *Renderer) arrow() string {
-	if r.UseUnicode {
-		return "→"
-	}
-	return "->"
-}
-
-func (r *Renderer) ellipsis() string {
-	if r.UseUnicode {
-		return "…"
-	}
-	return "..."
-}
-
-// versionTransition renders the "before -> after" version column.
-func (r *Renderer) versionTransition(before, after string) string {
-	return fmt.Sprintf("%s %s %s", safeVersion(before), r.arrow(), safeVersion(after))
-}
-
-func (r *Renderer) formatRow(row Row, nameWidth int, explain bool) string {
-	status := displayStatus(row)
-	label := statusLabel(status)
-	iconPlain := statusIcon(status, row.Start, r.UseUnicode)
-
-	version := "--"
-	elapsed := "--"
-	info := ""
-	switch status {
-	case agents.StatusUpdating:
-		if strings.TrimSpace(row.After) != "" {
-			version = r.versionTransition(row.Before, row.After)
-		} else {
-			version = fmt.Sprintf("%s %s %s", safeVersion(row.Before), r.arrow(), r.ellipsis())
-		}
-		if !row.Start.IsZero() {
-			elapsed = fmtElapsed(time.Since(row.Start))
-		}
-	case agents.StatusUpdated, agents.StatusUnchanged, agents.StatusDryRun:
-		version = r.versionTransition(row.Before, row.After)
-		elapsed = fmtElapsed(row.Duration)
-	case agents.StatusFailed:
-		version = r.versionTransition(row.Before, row.After)
-		elapsed = fmtElapsed(row.Duration)
-		if row.Reason != "" {
-			info = row.Reason
-		}
-	case agents.StatusSkipped:
-		if row.Reason != "" {
-			info = row.Reason
-		}
-	}
-
-	if explain && info == "" && row.Method != "" {
-		info = string(row.Method)
-	}
-
-	if status == agents.StatusDryRun {
-		info = "preview"
-	}
-
-	if info != "" {
-		info = " (" + info + ")"
-	}
-
-	prefix := runewidth.FillRight(row.Name, nameWidth) + " "
-	iconColumn := iconPlain
-	if !r.UseUnicode {
-		// ASCII icons such as "ok" and "dr" occupy two cells.
-		iconColumn = runewidth.FillRight(iconPlain, 2)
-	}
-	line := r.fitLine(fmt.Sprintf("%s%s %-9s %s %6s%s", prefix, iconColumn, label, version, elapsed, info))
-	// Color only an intact icon. The ASCII pending icon is also the first
-	// character of the ellipsis when truncation falls just before it.
-	if r.UseColor && strings.HasPrefix(strings.TrimSuffix(line, r.ellipsis()), prefix+iconPlain) {
-		return prefix + colorize(iconPlain, status) + line[len(prefix)+len(iconPlain):]
-	}
-	return line
-}
-
-func displayStatus(row Row) agents.Status {
-	if row.Status == agents.StatusSkipped && row.Reason == agents.ReasonManualInstall {
-		return statusManual
-	}
-	return row.Status
-}
-
-// statusLabel maps a display status to the text shown in the status column.
-func statusLabel(status agents.Status) string {
-	if status == agents.StatusUnchanged {
-		return "same"
-	}
-	return string(status)
-}
-
-func fmtElapsed(d time.Duration) string {
-	total := max(int(d.Seconds()), 0)
-	if total < 60 {
-		return fmt.Sprintf("%ds", total)
-	}
-	mins := total / 60
-	secs := total % 60
-	if mins < 60 {
-		return fmt.Sprintf("%dm%02ds", mins, secs)
-	}
-	hours := mins / 60
-	mins = mins % 60
-	return fmt.Sprintf("%dh%02dm", hours, mins)
-}
-
-// effectiveWidth returns the live terminal width when attached to a TTY,
-// falling back to r.Width so resizing a terminal mid-run avoids line wraps.
-func (r *Renderer) effectiveWidth() int {
-	if r.Out != nil {
-		if width, _, err := term.GetSize(int(r.Out.Fd())); err == nil && width > 0 {
-			return width
-		}
-	}
-	return r.Width
+	return strings.TrimRight(b.String()+tail, " ")
 }
 
 // sanitizeSingleLine strips ANSI escapes and replaces control characters
 // (including tabs, CR, LF) with spaces so noisy agent output cannot wrap
 // lines or corrupt cursor-up redraw math.
 func sanitizeSingleLine(s string) string {
-	s = version.StripANSI(s)
-	needsClean := false
-	for _, ch := range s {
+	return strings.Map(func(ch rune) rune {
 		if ch < 0x20 || ch == 0x7f {
-			needsClean = true
-			break
+			return ' '
+		}
+		return ch
+	}, version.StripANSI(s))
+}
+
+// Table renders the visible rows with every column aligned: glyph, name,
+// status, elapsed time, version change, note. Widths are chosen so that live
+// frames hold still: names are measured across all rows, status and time reserve
+// their widest value up front, and the variable-width versions come last.
+func (s Style) Table(rows []Row, width int, now time.Time) []string {
+	nameW, beforeW, timeW := 0, 0, 0
+	labelW := len(looks[agents.StatusUnchanged].label)
+	for _, row := range rows {
+		nameW = max(nameW, runewidth.StringWidth(row.Name))
+		if !row.Visible {
+			continue
+		}
+		labelW = max(labelW, len(looks[row.Status].label))
+		if row.Status == agents.StatusUpdating || rowElapsed(row, now) != "" {
+			timeW = len("59.9s")
+		}
+		// Arrows line up for ordinary versions. One with a prerelease or commit
+		// suffix runs past them instead of pushing every arrow to the right.
+		if before, _ := versionPair(row); !strings.ContainsAny(before, "-+") {
+			beforeW = max(beforeW, runewidth.StringWidth(before))
 		}
 	}
-	if !needsClean {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, ch := range s {
-		if ch < 0x20 || ch == 0x7f {
-			b.WriteByte(' ')
+
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if !row.Visible {
+			continue
+		}
+		lk := looks[row.Status]
+		glyph := s.glyph(row.Status)
+		if row.Status == agents.StatusUpdating {
+			glyph = s.spinner(now.Sub(row.Start))
+		}
+		spans := []span{
+			{glyph, lk.color}, {" ", ""},
+			{runewidth.FillRight(row.Name, nameW), bold}, {"  ", ""},
+			{runewidth.FillRight(lk.label, labelW), lk.color}, {"  ", ""},
+		}
+		if timeW > 0 {
+			spans = append(spans, span{fmt.Sprintf("%*s  ", timeW, rowElapsed(row, now)), ""})
+		}
+		before, after := versionPair(row)
+		if after == "" {
+			spans = append(spans, span{before, ""})
 		} else {
-			b.WriteRune(ch)
+			shared := sharedPrefix(before, after)
+			spans = append(spans, span{runewidth.FillRight(before, beforeW) + " -> " + after[:shared], ""}, span{after[shared:], lk.color})
 		}
+		if row.Note != "" {
+			spans = append(spans, span{"  " + row.Note, lk.color})
+		}
+		lines = append(lines, s.fit(spans, width))
+	}
+	return lines
+}
+
+func rowElapsed(row Row, now time.Time) string {
+	if row.Status == agents.StatusUpdating {
+		return FormatElapsed(now.Sub(row.Start))
+	}
+	return FormatElapsed(row.Duration)
+}
+
+// versionPair returns the versions to show. after is empty when there is no
+// change to point at.
+func versionPair(row Row) (before, after string) {
+	before, after = version.Short(row.Before), version.Short(row.After)
+	switch {
+	case before == after || after == "":
+		return before, ""
+	case before == "":
+		return "unknown", after
+	}
+	return before, after
+}
+
+// sharedPrefix returns how many leading bytes of after repeat before, cut back
+// to a version-component boundary, so only the part that moved is highlighted.
+func sharedPrefix(before, after string) int {
+	cut := 0
+	for i := 0; i < len(before) && i < len(after) && before[i] == after[i]; i++ {
+		if strings.IndexByte(".-+", after[i]) >= 0 {
+			cut = i + 1
+		}
+	}
+	return cut
+}
+
+// FormatElapsed renders a duration compactly. Anything that would print as
+// "0.0s" is blank: nothing ran.
+func FormatElapsed(d time.Duration) string {
+	switch {
+	case d < 50*time.Millisecond:
+		return ""
+	case d < 59950*time.Millisecond: // above this, %.1f would print "60.0s"
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	total := int(d.Round(time.Second).Seconds())
+	if total < 3600 {
+		return fmt.Sprintf("%dm%02ds", total/60, total%60)
+	}
+	return fmt.Sprintf("%dh%02dm", total/3600, total/60%60)
+}
+
+func (s Style) spinner(elapsed time.Duration) string {
+	frames := []string{"-", "\\", "|", "/"}
+	if s.Unicode {
+		frames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	}
+	return frames[int(max(elapsed, 0)/frameInterval)%len(frames)]
+}
+
+// Wrap breaks text at spaces so that it fits width when every line after the
+// first is indented by indent cells and the first starts at that same column.
+func Wrap(text string, indent, width int) string {
+	var b strings.Builder
+	col := indent
+	for i, word := range strings.Fields(sanitizeSingleLine(text)) {
+		w := runewidth.StringWidth(word)
+		switch {
+		case i == 0:
+		case col+1+w > width:
+			b.WriteString("\n" + strings.Repeat(" ", indent))
+			col = indent
+		default:
+			b.WriteByte(' ')
+			col++
+		}
+		b.WriteString(word)
+		col += w
 	}
 	return b.String()
 }
 
-// fitLine truncates the line to the renderer's width (ending in an ellipsis)
-// or pads it with spaces to exactly that width.
-func (r *Renderer) fitLine(line string) string {
-	line = sanitizeSingleLine(strings.TrimRight(line, "\r\n"))
-	width := r.effectiveWidth()
-	if width <= 0 {
-		return line
-	}
-	tail := runewidth.Truncate(r.ellipsis(), width, "")
-	return runewidth.FillRight(runewidth.Truncate(line, width, tail), width)
+// Renderer draws frames to a terminal, tracking how many lines the last frame
+// occupied so it can redraw in place.
+type Renderer struct {
+	Style
+	Out   *os.File
+	drawn int
 }
 
-// statusIcon picks the icon glyph for a display status; start feeds the
-// updating spinner's animation phase.
-func statusIcon(status agents.Status, start time.Time, unicode bool) string {
-	switch status {
-	case agents.StatusPending:
-		if unicode {
-			return "·"
+// NewRenderer builds a Renderer with capabilities detected from the environment.
+func NewRenderer(out *os.File) *Renderer {
+	return &Renderer{Style: DetectStyle(), Out: out}
+}
+
+// Size returns the live terminal size, so a resize mid-run is picked up by the
+// next frame. Height is 0 when unknown.
+func (r *Renderer) Size() (width, height int) {
+	if w, h, err := term.GetSize(int(r.Out.Fd())); err == nil && w > 0 {
+		return w, h
+	}
+	if w, err := strconv.Atoi(strings.TrimSpace(os.Getenv("COLUMNS"))); err == nil && w > 0 {
+		return w, 0
+	}
+	return 80, 0
+}
+
+// Frame builds one live frame: the table, then a status line that stays next to
+// the cursor.
+func (r *Renderer) Frame(rows []Row, start time.Time, detected int) []string {
+	now := time.Now()
+	width, height := r.Size()
+	// Writing the last column leaves the cursor in a pending-wrap state where
+	// erase-to-end-of-line would eat the character just written.
+	width--
+	done, visible := 0, 0
+	for _, row := range rows {
+		if row.Visible {
+			visible++
+			if row.Status != agents.StatusPending && row.Status != agents.StatusUpdating {
+				done++
+			}
 		}
-		return "."
-	case agents.StatusUpdating:
-		return spinnerGlyph(time.Since(start), unicode)
-	case agents.StatusUpdated:
-		if unicode {
-			return "✓"
+	}
+	progress := fmt.Sprintf("%d/%d done", done, visible)
+	if detected < len(rows) {
+		progress = fmt.Sprintf("detecting %d/%d", detected, len(rows))
+	}
+	status := r.statusLine(progress, now.Sub(start), width)
+	if visible == 0 {
+		return []string{status}
+	}
+	table := r.Table(rows, width, now)
+	// The cursor cannot move above the top of the screen, so a frame taller than
+	// the terminal would leave a copy of itself in scrollback on every redraw.
+	// The cursor's own line below the frame, the gap, and the status line need
+	// three rows.
+	if room := height - 3; height > 0 && len(table) > room {
+		keep := max(room-1, 0)
+		table = append(table[:keep:keep], fmt.Sprintf("  +%d more", len(table)-keep))
+	}
+	return append(table, "", status)
+}
+
+func (r *Renderer) statusLine(text string, elapsed time.Duration, width int) string {
+	return r.fit([]span{{r.spinner(elapsed), cyan}, {" " + text + "  " + FormatElapsed(elapsed), ""}}, width)
+}
+
+// Draw replaces the previous frame. Lines are overwritten in place in a single
+// write, with no erase first, so there is no blank moment to flicker.
+func (r *Renderer) Draw(lines []string) {
+	var b strings.Builder
+	if r.drawn > 0 {
+		fmt.Fprintf(&b, "\x1b[%dA", r.drawn)
+	}
+	b.WriteByte('\r')
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteString("\x1b[K\n")
+	}
+	b.WriteString("\x1b[J")
+	_, _ = io.WriteString(r.Out, b.String())
+	r.drawn = len(lines)
+}
+
+// Animate redraws frame on every tick and after every apply until events is
+// closed, then leaves final on screen. The cursor is hidden in between.
+func Animate[E any](r *Renderer, events <-chan E, apply func(E), frame, final func() []string) {
+	fmt.Fprint(r.Out, "\x1b[?25l")
+	defer fmt.Fprint(r.Out, "\x1b[?25h")
+	ticker := time.NewTicker(frameInterval)
+	defer ticker.Stop()
+	for {
+		r.Draw(frame())
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				r.Draw(final())
+				return
+			}
+			apply(ev)
+		case <-ticker.C:
 		}
-		return "ok"
-	case agents.StatusUnchanged:
-		if unicode {
-			return "≡"
-		}
-		return "="
-	case agents.StatusFailed:
-		if unicode {
-			return "✕"
-		}
-		return "x"
-	case agents.StatusSkipped:
-		if unicode {
-			return "–"
-		}
-		return "-"
-	case statusManual:
-		if unicode {
-			return "○"
-		}
-		return "o"
-	case agents.StatusDryRun:
-		if unicode {
-			return "≈"
-		}
-		return "dr"
-	default:
-		return "-"
 	}
 }
 
-func colorize(text string, status agents.Status) string {
-	code := ""
-	switch status {
-	case agents.StatusPending:
-		code = "90"
-	case agents.StatusUpdating:
-		code = "36"
-	case agents.StatusUpdated:
-		code = "32"
-	case agents.StatusUnchanged:
-		code = "90"
-	case agents.StatusFailed:
-		code = "31"
-	case agents.StatusSkipped:
-		code = "33"
-	case statusManual:
-		code = "33"
-	case agents.StatusDryRun:
-		code = "35"
-	}
-	if code == "" {
-		return text
-	}
-	return "\x1b[" + code + "m" + text + "\x1b[0m"
-}
-
-func safeVersion(v string) string {
-	if strings.TrimSpace(v) == "" {
-		return "unknown"
-	}
-	return v
+// Spin shows a status line while work runs, then removes it.
+func (r *Renderer) Spin(text string, work func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		work()
+	}()
+	start := time.Now()
+	Animate(r, done, func(struct{}) {}, func() []string {
+		width, _ := r.Size()
+		return []string{r.statusLine(text, time.Since(start), width-1)}
+	}, func() []string { return nil })
 }

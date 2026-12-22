@@ -458,7 +458,7 @@ func TestDryRunReportsPlan(t *testing.T) {
 	out = captureStdout(t, func() {
 		runAllWithUI(t.Context(), []agents.Agent{defaultAgent(t, "claude")}, newTestEnv(), options{DryRun: true})
 	})
-	if !strings.Contains(out, "1/1  dry-run:1") || strings.Contains(out, "ok:") {
+	if !strings.Contains(out, "claude  planned    1.0.0") || strings.Contains(out, "updated") {
 		t.Fatalf("dashboard counted previews as successful updates: %q", out)
 	}
 }

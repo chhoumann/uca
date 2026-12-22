@@ -1,0 +1,248 @@
+// Live dashboard tests on a real pseudo-terminal. A strict terminal emulator
+// interprets every byte uca writes and fails on anything it should not emit.
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/sys/unix"
+)
+
+// screen emulates just the sequences uca is allowed to use.
+type screen struct {
+	t             *testing.T
+	width, height int
+	lines         []string // scrollback and screen; the last height lines are on screen
+	row           int
+	carriage      bool // next text overwrites the line from column 0
+	overwritten   string
+	cursorHidden  bool
+	sgr           bool // a color or weight is active
+	sawSGR        bool
+	drawn         strings.Builder // every line ever completed, in order
+}
+
+var escapeRe = regexp.MustCompile(`^\x1b\[(\??)([0-9;]*)([A-Za-z])`)
+
+func (s *screen) write(data string) {
+	s.t.Helper()
+	for len(data) > 0 {
+		switch {
+		case data[0] == '\r':
+			s.commit()
+			s.carriage = true
+			data = data[1:]
+		case data[0] == '\n':
+			s.commit()
+			s.drawn.WriteString(s.lines[s.row] + "\n")
+			if s.sgr {
+				s.t.Errorf("style still active at end of line %q", s.lines[s.row])
+			}
+			s.row++
+			if s.row == len(s.lines) {
+				s.lines = append(s.lines, "")
+			}
+			s.carriage = true
+			data = data[1:]
+		case data[0] == 0x1b:
+			m := escapeRe.FindStringSubmatch(data)
+			if m == nil {
+				s.t.Fatalf("malformed escape sequence: %.20q", data)
+			}
+			s.escape(m[1], m[2], m[3])
+			data = data[len(m[0]):]
+		case data[0] < 0x20:
+			s.t.Fatalf("unexpected control character %q", data[0])
+		default:
+			end := strings.IndexFunc(data, func(r rune) bool { return r < 0x20 })
+			if end < 0 {
+				end = len(data)
+			}
+			s.text(data[:end])
+			data = data[end:]
+		}
+	}
+}
+
+func (s *screen) text(text string) {
+	if s.carriage {
+		s.overwritten, s.carriage = s.lines[s.row], false
+		s.lines[s.row] = ""
+	}
+	s.lines[s.row] += text
+	// While frames are being redrawn, a wrapped line breaks the cursor math.
+	if w := runewidth.StringWidth(s.lines[s.row]); s.cursorHidden && w >= s.width {
+		s.t.Errorf("line reaches the last of %d columns: %q", s.width, s.lines[s.row])
+	}
+}
+
+// commit applies what a real terminal shows once the cursor leaves a line that
+// was overwritten but not erased: leftovers of the longer previous text.
+func (s *screen) commit() {
+	if w := runewidth.StringWidth(s.lines[s.row]); runewidth.StringWidth(s.overwritten) > w {
+		s.t.Errorf("%q left behind parts of %q", s.lines[s.row], s.overwritten)
+	}
+	s.overwritten = ""
+}
+
+func (s *screen) escape(private, params, final string) {
+	n, _ := strconv.Atoi(params)
+	switch private + final {
+	case "A":
+		s.commit()
+		if top := max(len(s.lines)-s.height, 0); s.row-n < top {
+			s.t.Errorf("cursor moved %d up from line %d, past the top of the screen", n, s.row-top)
+		}
+		s.row = max(s.row-n, 0)
+	case "K":
+		if s.carriage {
+			s.lines[s.row], s.carriage = "", false
+		}
+		s.overwritten = ""
+	case "J":
+		// Only the status line may disappear. Erasing rows to draw them again
+		// shows a blank frame in between: flicker.
+		if rest := strings.TrimSpace(strings.Join(s.lines[s.row:], "\n")); strings.Contains(rest, "\n") {
+			s.t.Errorf("erased visible rows instead of overwriting them: %q", s.lines[s.row:])
+		}
+		s.lines = s.lines[:s.row+1]
+		s.lines[s.row] = ""
+		s.overwritten = ""
+	case "m":
+		s.sawSGR = true
+		s.sgr = params != "0"
+	case "?l", "?h":
+		if params != "25" {
+			s.t.Fatalf("unexpected private mode %s", params)
+		}
+		s.cursorHidden = final == "l"
+	default:
+		s.t.Fatalf("unexpected escape sequence ESC[%s%s%s", private, params, final)
+	}
+}
+
+// runOnTerminal runs uca on a pty and returns the resulting screen.
+func runOnTerminal(t *testing.T, args string, width, height int) *screen {
+	t.Helper()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("no pty available: %v", err)
+	}
+	defer ptmx.Close()
+	fd := int(ptmx.Fd())
+	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{Row: uint16(height), Col: uint16(width)}); err != nil {
+		t.Fatal(err)
+	}
+	tty, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := ucaCommand(args)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	err = cmd.Start()
+	tty.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Wait() }()
+
+	// Reading ends with EIO when uca exits and the last tty handle closes.
+	output, _ := io.ReadAll(ptmx)
+	s := &screen{t: t, width: width, height: height, lines: []string{""}}
+	s.write(strings.ReplaceAll(string(output), "\r\n", "\n"))
+	return s
+}
+
+func (s *screen) String() string { return strings.Join(s.lines, "\n") }
+
+func TestTerminalUpdate(t *testing.T) {
+	fakeMachine(t)
+	for _, width := range []int{120, 80, 40} {
+		t.Run(strconv.Itoa(width), func(t *testing.T) {
+			_ = os.Remove(os.Getenv("PATH") + "/claude-updated")
+			s := runOnTerminal(t, "--only claude,amp,droid", width, 24)
+			if !strings.Contains(s.drawn.String(), "claude  updating") {
+				t.Error("never showed the update in progress")
+			}
+			if s.cursorHidden {
+				t.Error("cursor left hidden")
+			}
+			if width < 80 {
+				return
+			}
+			got := timesRe.ReplaceAllString(s.String(), "")
+			want := `= amp     unchanged  1.0.0
+✓ claude  updated    2.1.353 -> 2.1.354
+✗ droid   failed     1.38.2  permission
+
+✗ droid failed: permission
+  cause    Error: EACCES: permission denied, open droid
+`
+			if !strings.HasPrefix(got, want) || !strings.Contains(got, "\n1 updated, 1 unchanged, 1 failed in ") {
+				t.Errorf("final screen =\n%s\nwant prefix\n%s", got, want)
+			}
+		})
+	}
+}
+
+// timesRe matches the elapsed column, blank for a command too fast to time.
+var timesRe = regexp.MustCompile(`(?m) (?:\d\.\ds| {4})  \b`)
+
+func TestTerminalShorterThanTable(t *testing.T) {
+	fakeMachine(t)
+	s := runOnTerminal(t, "--only claude,amp,droid", 80, 5)
+	for _, name := range []string{"= amp ", "✓ claude "} {
+		if n := strings.Count(s.String(), name); n != 1 {
+			t.Errorf("%q printed %d times, want 1:\n%s", name, n, s)
+		}
+	}
+}
+
+func TestTerminalNoColor(t *testing.T) {
+	fakeMachine(t)
+	for _, args := range []string{"--only claude,droid", "--check", "--dry-run --explain", "--help"} {
+		t.Run(args, func(t *testing.T) {
+			t.Setenv("NO_COLOR", "")
+			if s := runOnTerminal(t, args, 80, 24); !s.sawSGR {
+				t.Error("no styling without NO_COLOR; the check below would prove nothing")
+			}
+			t.Setenv("NO_COLOR", "1")
+			if s := runOnTerminal(t, args, 80, 24); s.sawSGR {
+				t.Error("NO_COLOR output contains styling")
+			}
+		})
+	}
+}
+
+func TestDumbTerminalGetsPlainLines(t *testing.T) {
+	fakeMachine(t)
+	t.Setenv("TERM", "dumb")
+	s := runOnTerminal(t, "--only amp", 80, 24)
+	if got := s.String(); !strings.HasPrefix(got, "amp: unchanged 1.0.0 (") {
+		t.Fatalf("dumb terminal output = %q", got)
+	}
+}
+
+func TestTerminalDryRunPrintsCommands(t *testing.T) {
+	fakeMachine(t)
+	s := runOnTerminal(t, "--dry-run --only claude,codex", 80, 24)
+	if !strings.Contains(s.String(), "Would run\n  claude update\n  npm install -g @openai/codex@latest\n") {
+		t.Fatalf("dry run did not print its commands:\n%s", s)
+	}
+}

@@ -1,4 +1,4 @@
-// Plain-text and JSON result rendering for non-UI runs.
+// Plain-text and JSON result rendering for pipes, --quiet, and dumb terminals.
 package main
 
 import (
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/version"
 )
 
 func cmdString(args []string) string {
@@ -54,62 +55,78 @@ func printDryRunPlan(results []result) {
 	}
 }
 
+// planStep is one command a dry run would execute and the agents it covers.
+type planStep struct {
+	names []string
+	cmd   string
+}
+
+// planSteps lists the commands in order, once each: node agents under one
+// manager share a single install.
+func planSteps(results []result) []planStep {
+	steps := []planStep{}
+	index := map[string]int{}
+	for _, res := range results {
+		if res.Status != agents.StatusDryRun {
+			continue
+		}
+		i, ok := index[res.UpdateCmd]
+		if !ok {
+			i = len(steps)
+			index[res.UpdateCmd] = i
+			steps = append(steps, planStep{cmd: res.UpdateCmd})
+		}
+		steps[i].names = append(steps[i].names, res.Agent.Name)
+	}
+	return steps
+}
+
 // dryRunPlanLines renders the dry-run plan, collapsing agents that share a batch
 // command onto a single line (e.g. "codex, opencode, pi: bun add -g ...") so the
 // batch command is shown once rather than repeated per agent.
 func dryRunPlanLines(results []result) []string {
 	lines := make([]string, 0, len(results))
-	printedCmd := map[string]bool{}
-	for i, res := range results {
+	steps := planSteps(results)
+	for _, res := range results {
 		if res.Status != agents.StatusDryRun {
-			// skipped / other: print individually, in place.
 			lines = append(lines, formatResult(res))
 			continue
 		}
-		if printedCmd[res.UpdateCmd] {
-			continue
+		// A step prints in place of the first agent it covers.
+		if len(steps) > 0 && steps[0].names[0] == res.Agent.Name {
+			lines = append(lines, fmt.Sprintf("%s: %s", strings.Join(steps[0].names, ", "), steps[0].cmd))
+			steps = steps[1:]
 		}
-		printedCmd[res.UpdateCmd] = true
-		names := []string{res.Agent.Name}
-		for _, other := range results[i+1:] {
-			if other.Status == agents.StatusDryRun && other.UpdateCmd == res.UpdateCmd {
-				names = append(names, other.Agent.Name)
-			}
-		}
-		lines = append(lines, fmt.Sprintf("%s: %s", strings.Join(names, ", "), res.UpdateCmd))
 	}
 	return lines
 }
 
-func printExplainDetails(results []result) {
-	for _, res := range results {
-		if strings.TrimSpace(res.Explain) == "" {
-			continue
-		}
-		fmt.Fprintf(os.Stdout, "%s: %s\n", res.Agent.Name, res.Explain)
-	}
-}
-
 func formatResult(res result) string {
 	name := res.Agent.Name
+	ran := fmt.Sprintf("%s (%s)", versionChange(res.Before, res.After), fmtDuration(res.Duration))
 	switch res.Status {
 	case agents.StatusSkipped:
 		return fmt.Sprintf("%s: skipped (%s)", name, res.Reason)
 	case agents.StatusFailed:
-		reason := strings.TrimSpace(res.Reason)
-		if reason != "" {
-			return fmt.Sprintf("%s: failed (%s; %s -> %s (%s))", name, reason, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
-		}
-		return fmt.Sprintf("%s: failed (%s -> %s (%s))", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
+		return fmt.Sprintf("%s: failed (%s) %s", name, res.Reason, ran)
 	case agents.StatusDryRun:
 		return fmt.Sprintf("%s: %s", name, res.UpdateCmd)
 	case agents.StatusUpdated:
-		return fmt.Sprintf("%s: %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
+		return fmt.Sprintf("%s: %s", name, ran)
 	case agents.StatusUnchanged:
-		return fmt.Sprintf("%s: unchanged %s -> %s (%s)", name, safeVersion(res.Before), safeVersion(res.After), fmtDuration(res.Duration))
+		return fmt.Sprintf("%s: unchanged %s", name, ran)
 	default:
 		return fmt.Sprintf("%s: unknown", name)
 	}
+}
+
+// versionChange renders "before -> after", or one version when nothing moved.
+func versionChange(before, after string) string {
+	before, after = safeVersion(version.Short(before)), safeVersion(version.Short(after))
+	if before == after {
+		return before
+	}
+	return before + " -> " + after
 }
 
 func formatExplain(res result) string {

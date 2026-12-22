@@ -57,6 +57,25 @@ func FormatWithToken(before, newVersion string) string {
 	return strings.Replace(before, token, newVersion, 1)
 }
 
+// Short returns just the version from a decorated `--version` line, for
+// display: "2.1.354 (Claude Code)" -> "2.1.354". A later token that extends the
+// first is the more specific release identifier ("0.1.0 (0.1.0-R708.1)" ->
+// "0.1.0-R708.1"). Text without a version token is returned unchanged.
+func Short(s string) string {
+	s = strings.TrimSpace(StripANSI(s))
+	tokens := semverTokenRe.FindAllString(s, -1)
+	if len(tokens) == 0 {
+		return s
+	}
+	short := tokens[0]
+	for _, token := range tokens[1:] {
+		if strings.HasPrefix(token, short+"-") {
+			short = token
+		}
+	}
+	return short
+}
+
 // Same reports whether two parsed `--version` outputs denote the same version.
 // Exact string equality counts; otherwise both must contain the same sequence
 // of version tokens. Tools decorate the version with state that toggles between

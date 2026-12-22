@@ -17,7 +17,6 @@ import (
 	"github.com/chhoumann/uca/internal/ui"
 	"github.com/chhoumann/uca/internal/vercache"
 	"github.com/chhoumann/uca/internal/version"
-	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
 
@@ -33,7 +32,7 @@ const versionCmdTimeout = 10 * time.Second
 var verCache *vercache.Cache
 
 func shouldShowUI(opts options) bool {
-	return !opts.Quiet && !opts.JSON && term.IsTerminal(int(os.Stdout.Fd()))
+	return !opts.Quiet && !opts.JSON && !ui.IsDumb() && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 func runAll(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options, uiEnabled bool) []result {
@@ -334,7 +333,7 @@ func runTask(ctx context.Context, task updateTask, cmd []string, env *detect.Env
 func retryLog(batch, individual string) string {
 	batch = strings.TrimRight(batch, "\n")
 	individual = strings.TrimSpace(individual)
-	if strings.TrimSpace(batch) == "" {
+	if strings.TrimSpace(batch) == "" || strings.TrimSpace(batch) == individual {
 		return individual
 	}
 	if individual == "" {
@@ -352,52 +351,33 @@ type updateEvent struct {
 }
 
 func runAllWithUI(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options) []result {
-	events := make(chan updateEvent, len(selected)*4)
-	done := make(chan struct{})
-
-	rows := make([]ui.Row, len(selected))
-	nameWidth := 0
-	for i, agent := range selected {
-		rows[i] = ui.Row{Name: agent.Name, Status: agents.StatusPending, Visible: false}
-		nameWidth = max(nameWidth, runewidth.StringWidth(agent.Name))
-	}
-
-	renderer := ui.NewRenderer(os.Stdout)
-	renderer.DryRun = opts.DryRun
-	start := time.Now()
-	renderer.HideCursor()
-	totalAgents := len(selected)
-	detected := make([]bool, len(selected))
-	detectedCount := 0
-	renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-
-	ticker := time.NewTicker(120 * time.Millisecond)
+	// Room for every agent's detect, start, and finish events: workers never
+	// wait for the terminal.
+	events := make(chan updateEvent, len(selected)*3)
+	var results []result
 	go func() {
-		defer close(done)
-		for {
-			select {
-			case ev, ok := <-events:
-				if !ok {
-					ticker.Stop()
-					renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-					return
-				}
-				if ev.Phase == agents.PhaseDetect && !detected[ev.Index] {
-					detected[ev.Index] = true
-					detectedCount++
-				}
-				ui.ApplyEvent(&rows[ev.Index], toUIEvent(ev))
-				renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-			case <-ticker.C:
-				renderer.Draw(renderer.RenderFrame(rows, nameWidth, start, opts.Explain, detectedCount, totalAgents))
-			}
-		}
+		defer close(events)
+		results = runAllWithEvents(ctx, selected, env, opts, events)
 	}()
 
-	results := runAllWithEvents(ctx, selected, env, opts, events)
-	close(events)
-	<-done
-	renderer.ShowCursor()
+	rows := make([]ui.Row, len(selected))
+	for i, agent := range selected {
+		rows[i].Name = agent.Name
+	}
+	detected := 0
+	start := time.Now()
+	r := ui.NewRenderer(os.Stdout)
+	ui.Animate(r, events, func(ev updateEvent) {
+		if ev.Phase == agents.PhaseDetect {
+			detected++
+		}
+		ui.ApplyEvent(&rows[ev.Index], toUIEvent(ev))
+	}, func() []string {
+		return r.Frame(rows, start, detected)
+	}, func() []string {
+		width, _ := r.Size()
+		return r.Table(rows, width-1, time.Now())
+	})
 	return results
 }
 
@@ -409,7 +389,6 @@ func toUIEvent(ev updateEvent) ui.Event {
 		Phase:    ev.Phase,
 		Status:   ev.Result.Status,
 		Reason:   ev.Result.Reason,
-		Method:   ev.Result.Method,
 		Before:   ev.Result.Before,
 		After:    ev.Result.After,
 		Duration: ev.Result.Duration,

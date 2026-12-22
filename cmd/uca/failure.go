@@ -5,38 +5,60 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/runner"
+	"github.com/chhoumann/uca/internal/version"
 )
 
 func setFailureResult(res *result, exitCode int, updateCmd []string, output string, timeout time.Duration) {
 	res.Status = agents.StatusFailed
+	res.FailedCmd = cmdString(updateCmd)
+	res.Cause = failureCause(output)
 	switch exitCode {
 	case runner.ExitCodeTimeout:
 		res.Reason = "timeout"
 		if timeout > 0 {
-			res.Explain = appendHint(res.Explain, fmt.Sprintf("command timed out after %s; rerun with --timeout 0 or increase it", timeout.Round(time.Second)))
+			res.Hint = fmt.Sprintf("command timed out after %s; rerun with --timeout 0 or increase it", timeout.Round(time.Second))
 		} else {
-			res.Explain = appendHint(res.Explain, "command timed out; rerun with a larger --timeout")
+			res.Hint = "command timed out; rerun with a larger --timeout"
 		}
-		return
 	case runner.ExitCodeCanceled:
-		res.Reason = "canceled"
-		res.Explain = appendHint(res.Explain, "interrupted; retry the update")
-		return
+		res.Reason = agents.ReasonCanceled
+		res.Hint = "interrupted; retry the update"
+	default:
+		res.Reason, res.Hint = classifyUpdateFailure(updateCmd, output)
+		if res.Reason == "" {
+			res.Reason = fmt.Sprintf("exit %d", exitCode)
+		}
 	}
-	reason, hint := classifyUpdateFailure(updateCmd, output)
-	if reason == "" {
-		res.Reason = fmt.Sprintf("exit %d", exitCode)
-	} else {
-		res.Reason = reason
+	res.Explain = appendHint(res.Explain, res.Hint)
+}
+
+var (
+	npmErrorPrefixRe = regexp.MustCompile(`^npm (?:error|ERR!) ?`)
+	causeRe          = regexp.MustCompile(`(?i)\b(?:error|fatal|failed|failure|denied|refused|cannot|not found|timed out)\b|\bE[A-Z]{4,}:`)
+)
+
+// failureCause picks the one line of a failed command's output that says what
+// went wrong: the first that reads like an error, else the last one printed.
+// npm puts "npm error" on every line, so that prefix does not count.
+func failureCause(output string) string {
+	last := ""
+	for line := range strings.Lines(version.StripANSI(output)) {
+		line = strings.TrimSpace(npmErrorPrefixRe.ReplaceAllString(strings.TrimSpace(line), ""))
+		if line == "" {
+			continue
+		}
+		if causeRe.MatchString(line) {
+			return line
+		}
+		last = line
 	}
-	if hint != "" {
-		res.Explain = appendHint(res.Explain, hint)
-	}
+	return last
 }
 
 func classifyUpdateFailure(updateCmd []string, output string) (string, string) {

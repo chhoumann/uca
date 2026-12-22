@@ -48,6 +48,7 @@ const (
 	ReasonManualInstall = "manual install"
 	ReasonQuota         = "quota"
 	ReasonNpmNotEmpty   = "npm ENOTEMPTY"
+	ReasonCanceled      = "canceled"
 )
 
 // Update lifecycle phases emitted to the live UI.

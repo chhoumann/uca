@@ -113,10 +113,10 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 		var detail string
 		switch res.State {
 		case checkOutdated:
-			detail = fmt.Sprintf("outdated (%s -> %s)", safeVersion(res.Current), safeVersion(res.Latest))
+			detail = fmt.Sprintf("outdated (%s)", versionChange(res.Current, res.Latest))
 			outdated = append(outdated, res.Agent.Name)
 		case checkUpToDate:
-			detail = fmt.Sprintf("up-to-date (%s)", safeVersion(res.Current))
+			detail = fmt.Sprintf("up-to-date (%s)", safeVersion(version.Short(res.Current)))
 			upToDate = append(upToDate, res.Agent.Name)
 		case checkMissing:
 			detail = res.Reason
@@ -125,7 +125,7 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			}
 			missing = append(missing, res.Agent.Name)
 		default: // unknown
-			detail = fmt.Sprintf("%s (latest unknown)", safeVersion(res.Current))
+			detail = fmt.Sprintf("%s (latest unknown)", safeVersion(version.Short(res.Current)))
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Quiet {

@@ -206,3 +206,19 @@ func TestCompare(t *testing.T) {
 		}
 	}
 }
+
+func TestShort(t *testing.T) {
+	for in, want := range map[string]string{
+		"2.1.354 (Claude Code)":          "2.1.354",
+		"codex-cli 0.179.0":              "0.179.0",
+		"2026.12.18-b07d2aa":             "2026.12.18-b07d2aa",
+		"Muse Code 0.1.0 (0.1.0-R708.1)": "0.1.0-R708.1",
+		"1.4.0 (node 24.1.0)":            "1.4.0",
+		"nightly":                        "nightly",
+		"":                               "",
+	} {
+		if got := Short(in); got != want {
+			t.Errorf("Short(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

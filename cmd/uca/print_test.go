@@ -101,3 +101,94 @@ func TestPrintLogsVerboseIncludesUnchangedWithOutput(t *testing.T) {
 		t.Fatalf("verbose printLogs should skip unchanged agent with no output: %q", out)
 	}
 }
+
+// The JSON shape is a public contract: field names, order, types, and which
+// fields are omitted when empty.
+func TestJSONSchemaIsStable(t *testing.T) {
+	update := buildReport([]result{
+		{Agent: agents.Agent{Name: "claude"}, Method: agents.KindNative, Status: agents.StatusUpdated, Before: "2.1.353 (Claude Code)", After: "2.1.354 (Claude Code)", Duration: 1900 * time.Millisecond, UpdateCmd: "claude update", Explain: "why"},
+		{Agent: agents.Agent{Name: "droid"}, Method: agents.KindNpm, Status: agents.StatusFailed, Reason: "permission", FailedCmd: "internal", Cause: "internal", Hint: "internal", Log: "internal"},
+		{Agent: agents.Agent{Name: "pi"}, Status: agents.StatusSkipped, Reason: agents.ReasonMissing},
+	}, []string{"bogus"}, options{DryRun: true})
+	check := buildCheckReport([]checkResult{
+		{Agent: agents.Agent{Name: "codex"}, Method: agents.KindNpm, State: checkOutdated, Current: "codex-cli 0.178.1", Latest: "0.179.0", Explain: "why"},
+		{Agent: agents.Agent{Name: "pi"}, State: checkMissing, Reason: agents.ReasonMissing},
+	}, nil)
+	for _, tc := range []struct {
+		name   string
+		report any
+		want   string
+	}{
+		{"update", update, `{
+  "dryRun": true,
+  "agents": [
+    {
+      "name": "claude",
+      "method": "native",
+      "status": "updated",
+      "before": "2.1.353 (Claude Code)",
+      "after": "2.1.354 (Claude Code)",
+      "durationSeconds": 2,
+      "updateCmd": "claude update",
+      "explain": "why"
+    },
+    {
+      "name": "droid",
+      "method": "npm",
+      "status": "failed",
+      "reason": "permission",
+      "durationSeconds": 0
+    },
+    {
+      "name": "pi",
+      "status": "skipped",
+      "reason": "missing",
+      "durationSeconds": 0
+    }
+  ],
+  "unknownNames": [
+    "bogus"
+  ],
+  "summary": {
+    "failed": 1,
+    "skipped": 1,
+    "updated": 1
+  }
+}
+`},
+		{"check", check, `{
+  "agents": [
+    {
+      "name": "codex",
+      "method": "npm",
+      "state": "outdated",
+      "current": "codex-cli 0.178.1",
+      "latest": "0.179.0",
+      "explain": "why"
+    },
+    {
+      "name": "pi",
+      "state": "missing",
+      "reason": "missing"
+    }
+  ],
+  "summary": {
+    "missing": 1,
+    "outdated": 1
+  }
+}
+`},
+		{"empty", buildReport(nil, nil, options{}), "{\n  \"dryRun\": false,\n  \"agents\": [],\n  \"summary\": {}\n}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := captureStdout(t, func() {
+				if err := writeJSON(tc.report); err != nil {
+					t.Error(err)
+				}
+			})
+			if got != tc.want {
+				t.Fatalf("JSON changed:\n%s\nwant\n%s", got, tc.want)
+			}
+		})
+	}
+}

@@ -1,58 +1,163 @@
 package ui
 
 import (
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/version"
 	"github.com/mattn/go-runewidth"
 )
 
-func TestFormatRowUpdatingShowsTargetVersion(t *testing.T) {
-	row := Row{
-		Name:   "codex",
-		Status: agents.StatusUpdating,
-		Before: "codex-cli 0.90.0-alpha.5",
-		After:  "codex-cli 0.98.0",
-		Start:  time.Now(),
+var (
+	plain   = Style{}
+	unicode = Style{Unicode: true}
+	color   = Style{Color: true, Unicode: true}
+)
+
+func table(s Style, width int, rows ...Row) []string {
+	for i := range rows {
+		rows[i].Visible = true
 	}
-	r := &Renderer{Width: 200, UseColor: false, UseUnicode: true}
-	got := r.formatRow(row, len(row.Name), false)
-	if !strings.Contains(got, "codex-cli 0.90.0-alpha.5 → codex-cli 0.98.0") {
-		t.Fatalf("formatRow() did not include target version; got %q", got)
+	return s.Table(rows, width, time.Now())
+}
+
+func TestTableAlignsColumns(t *testing.T) {
+	got := table(unicode, 0,
+		Row{Name: "claude", Status: agents.StatusUpdated, Before: "2.1.353 (Claude Code)", After: "2.1.354 (Claude Code)", Duration: 1900 * time.Millisecond},
+		Row{Name: "opencode", Status: agents.StatusUpdated, Before: "1.19.4", After: "1.19.6", Duration: 12300 * time.Millisecond},
+		Row{Name: "gemini", Status: agents.StatusUnchanged, Before: "0.74.1", After: "0.74.1"},
+		Row{Name: "droid", Status: agents.StatusFailed, Before: "1.38.2", Duration: 900 * time.Millisecond, Note: "permission"},
+		Row{Name: "cursor", Status: agents.StatusUpdated, Before: "2026.12.11-3fa9c1e", After: "2026.12.18-b07d2aa", Duration: 3500 * time.Millisecond},
+	)
+	want := []string{
+		"✓ claude    updated     1.9s  2.1.353 -> 2.1.354",
+		"✓ opencode  updated    12.3s  1.19.4  -> 1.19.6",
+		"= gemini    unchanged         0.74.1",
+		"✗ droid     failed      0.9s  1.38.2  permission",
+		"✓ cursor    updated     3.5s  2026.12.11-3fa9c1e -> 2026.12.18-b07d2aa",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Table() =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
-func TestRecolorIconDoesNotCorruptName(t *testing.T) {
-	// droid in dry-run: ASCII icon is "dr", which also starts the name "droid".
-	row := Row{Name: "droid", Status: agents.StatusDryRun, Before: "1.0.0", After: "1.0.0"}
-	r := &Renderer{Width: 200, UseColor: true, UseUnicode: false}
-	line := r.formatRow(row, len(row.Name), false)
-	if !strings.Contains(line, "droid \x1b[35mdr\x1b[0m") {
-		t.Fatalf("formatRow() did not color the icon at its position; got %q", line)
-	}
-	if strings.Contains(line, "\x1b[35mdr\x1b[0moid") {
-		t.Fatalf("formatRow() corrupted the name by coloring 'dr' inside 'droid'; got %q", line)
+// Columns must not move from one live frame to the next as agents change state
+// and slower versions arrive.
+func TestTableColumnsHoldStillWhileUpdating(t *testing.T) {
+	now := time.Now()
+	codex := Row{Name: "codex", Visible: true, Status: agents.StatusUpdating, Start: now, Before: "0.178.1", After: "0.179.0"}
+	cursor := Row{Name: "cursor", Visible: true, Status: agents.StatusUpdating, Start: now, Before: "2026.12.11-3fa9c1e"}
+	want := -1
+	for _, elapsed := range []time.Duration{0, time.Second, 11 * time.Second, 70 * time.Second} {
+		for _, done := range []bool{false, true} {
+			if done {
+				cursor.Status, cursor.After, cursor.Duration = agents.StatusUnchanged, "2026.12.18-b07d2aa", time.Second
+			}
+			line := plain.Table([]Row{codex, cursor}, 0, now.Add(elapsed))[0]
+			if at := strings.Index(line, "->"); want < 0 {
+				want = at
+			} else if at != want {
+				t.Errorf("after %v (done %v) the arrow moved from column %d to %d: %q", elapsed, done, want, at, line)
+			}
+		}
 	}
 }
 
-func TestFormatRowColorsIconBySemanticStatus(t *testing.T) {
-	r := &Renderer{Width: 200, UseColor: true, UseUnicode: false}
-
-	// Unchanged rows render the "same" label but must still color the icon gray.
-	unchanged := Row{Name: "codex", Status: agents.StatusUnchanged, Before: "1.0.0", After: "1.0.0"}
-	line := r.formatRow(unchanged, len(unchanged.Name), false)
-	if !strings.Contains(line, "codex \x1b[90m=\x1b[0m") {
-		t.Fatalf("formatRow() unchanged row icon should be gray; got %q", line)
+func TestTableAlignsWideNames(t *testing.T) {
+	got := table(plain, 0,
+		Row{Name: "測試", Status: agents.StatusUnchanged, Before: "1.0.0"},
+		Row{Name: "e\u0301", Status: agents.StatusUnchanged, Before: "1.0.0"},
+		Row{Name: "tester", Status: agents.StatusUnchanged, Before: "1.0.0"},
+	)
+	for _, line := range got {
+		before, _, _ := strings.Cut(line, "unchanged")
+		if w := runewidth.StringWidth(before); w != 10 {
+			t.Errorf("status column starts at cell %d, want 10: %q", w, line)
+		}
 	}
+}
 
-	// Manual-install skipped rows render the "manual" label but must keep the
-	// skipped yellow on the icon.
-	manual := Row{Name: "amp", Status: agents.StatusSkipped, Reason: agents.ReasonManualInstall}
-	line = r.formatRow(manual, len(manual.Name), false)
-	if !strings.Contains(line, "amp \x1b[33mo\x1b[0m") {
-		t.Fatalf("formatRow() manual-install row icon should be yellow; got %q", line)
+func TestTableColorsOnlyTheVersionPartThatMoved(t *testing.T) {
+	got := table(color, 0, Row{Name: "codex", Status: agents.StatusUpdated, Before: "codex-cli 0.178.1", After: "codex-cli 0.179.0"})[0]
+	if !strings.HasSuffix(got, "0.178.1 -> 0.\x1b[32m179.0\x1b[0m") {
+		t.Fatalf("version change not highlighted at the moved component: %q", got)
+	}
+}
+
+func TestTableTruncationKeepsEscapesIntact(t *testing.T) {
+	row := Row{Name: "測試-agent", Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0", Duration: time.Second, Note: "note"}
+	full := runewidth.StringWidth(table(unicode, 0, row)[0])
+	for width := 1; width <= full; width++ {
+		line := table(color, width, row)[0]
+		if strings.Count(line, "\x1b[")%2 != 0 {
+			t.Errorf("width %d left a style open: %q", width, line)
+		}
+		visible := version.StripANSI(line)
+		if w := runewidth.StringWidth(visible); w > width || strings.Contains(visible, "\x1b") {
+			t.Errorf("width %d rendered %d cells: %q", width, w, line)
+		}
+		if width < full && !strings.HasSuffix(visible, "…") {
+			t.Errorf("width %d cut text without an ellipsis: %q", width, line)
+		}
+	}
+}
+
+func TestTableWithoutUnicodeIsASCII(t *testing.T) {
+	for status := range looks {
+		line := table(plain, 24, Row{Name: "agent", Status: status, Before: "1.0.0", After: "1.1.0", Note: "a long enough note"})[0]
+		if i := strings.IndexFunc(line, func(r rune) bool { return r > 0x7e }); i >= 0 {
+			t.Errorf("%s: non-ASCII output without unicode support: %q", status, line)
+		}
+	}
+}
+
+func TestTableSanitizesAgentOutput(t *testing.T) {
+	line := table(unicode, 0, Row{Name: "x\ty", Status: agents.StatusFailed, Before: "\x1b[32mbad\r\nversion\x1b[0m"})[0]
+	if strings.ContainsAny(line, "\x1b\t\r\n") {
+		t.Fatalf("control characters reached the terminal: %q", line)
+	}
+}
+
+func TestVersionPair(t *testing.T) {
+	for _, tc := range []struct{ before, after, wantBefore, wantAfter string }{
+		{"1.0.0", "1.1.0", "1.0.0", "1.1.0"},
+		{"1.0.0", "1.0.0", "1.0.0", ""},
+		{"1.0.0", "", "1.0.0", ""},
+		{"", "1.1.0", "unknown", "1.1.0"},
+		{"", "", "", ""},
+	} {
+		before, after := versionPair(Row{Before: tc.before, After: tc.after})
+		if before != tc.wantBefore || after != tc.wantAfter {
+			t.Errorf("versionPair(%q, %q) = %q, %q, want %q, %q", tc.before, tc.after, before, after, tc.wantBefore, tc.wantAfter)
+		}
+	}
+}
+
+func TestFormatElapsed(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		-time.Second:             "",
+		49 * time.Millisecond:    "",
+		50 * time.Millisecond:    "0.1s",
+		59949 * time.Millisecond: "59.9s",
+		59950 * time.Millisecond: "1m00s",
+		125 * time.Second:        "2m05s",
+		3725 * time.Second:       "1h02m",
+	} {
+		if got := FormatElapsed(d); got != want {
+			t.Errorf("FormatElapsed(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestWrapHangsUnderFirstWord(t *testing.T) {
+	got := "not installed: " + Wrap("amp, gemini, claude, codex", 15, 30)
+	want := "not installed: amp, gemini,\n               claude, codex"
+	if got != want {
+		t.Fatalf("Wrap() =\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -72,173 +177,52 @@ func TestShouldUseUnicodeLocalePrecedence(t *testing.T) {
 	}
 }
 
-func TestFormatRowUsesAsciiArrowWithoutUnicode(t *testing.T) {
-	row := Row{Name: "codex", Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0"}
-	r := &Renderer{Width: 200, UseColor: false, UseUnicode: false}
-	line := r.formatRow(row, len(row.Name), false)
-	if !strings.Contains(line, "1.0.0 -> 1.1.0") {
-		t.Fatalf("formatRow() ASCII should use '->'; got %q", line)
-	}
-	if strings.Contains(line, "→") {
-		t.Fatalf("formatRow() leaked a unicode arrow under !UseUnicode; got %q", line)
-	}
-}
-
-func TestRenderDashboardSuppressesDetectingAfterCompletion(t *testing.T) {
-	r := &Renderer{Width: 200, UseColor: false, UseUnicode: false}
-	start := time.Now()
-	rows := []Row{
-		{Name: "claude", Status: agents.StatusUpdated, Visible: true, Before: "1", After: "1"},
-		{Name: "codex", Status: agents.StatusPending, Visible: true},
-	}
-	out := r.renderDashboard(rows, 6, start, false, 1, 2)
-	if strings.Contains(out, "detecting") {
-		t.Fatalf("renderDashboard showed 'detecting' after a row completed; got %q", out)
-	}
-
-	pending := []Row{
-		{Name: "claude", Status: agents.StatusPending, Visible: true},
-		{Name: "codex", Status: agents.StatusPending, Visible: true},
-	}
-	out = r.renderDashboard(pending, 6, start, false, 1, 2)
-	if !strings.Contains(out, "detecting 1/2") {
-		t.Fatalf("renderDashboard should advertise detection progress before completion; got %q", out)
-	}
-}
-
 func TestApplyEvent(t *testing.T) {
-	// detect of a manual-install agent -> visible, shown as skipped.
-	row := Row{}
-	ApplyEvent(&row, Event{Phase: agents.PhaseDetect, Show: true, Status: agents.StatusSkipped, Reason: agents.ReasonManualInstall, Method: agents.KindNative})
-	if !row.Visible || row.Status != agents.StatusSkipped || row.Reason != agents.ReasonManualInstall {
-		t.Fatalf("detect(manual) row = %+v", row)
+	var row Row
+	ApplyEvent(&row, Event{Phase: agents.PhaseDetect, Show: true, Status: agents.StatusSkipped, Reason: agents.ReasonManualInstall})
+	ApplyEvent(&row, Event{Phase: agents.PhaseFinish, Status: agents.StatusSkipped, Reason: agents.ReasonManualInstall})
+	if !row.Visible || row.Status != StatusManual || row.Note == "" {
+		t.Fatalf("manual install row = %+v", row)
 	}
 
-	// detect of a normal updatable agent -> pending.
 	row = Row{}
-	ApplyEvent(&row, Event{Phase: agents.PhaseDetect, Show: true, Method: agents.KindNpm, Before: "1.0.0"})
+	ApplyEvent(&row, Event{Phase: agents.PhaseDetect, Show: true, Before: "1.0.0"})
 	if !row.Visible || row.Status != agents.StatusPending || row.Before != "1.0.0" {
-		t.Fatalf("detect(normal) row = %+v", row)
+		t.Fatalf("detected row = %+v", row)
 	}
-
-	// start -> updating, target version captured.
 	start := time.Now()
-	ApplyEvent(&row, Event{Phase: agents.PhaseStart, Time: start, Before: "1.0.0", After: "1.1.0", Method: agents.KindNpm})
+	ApplyEvent(&row, Event{Phase: agents.PhaseStart, Time: start, Before: "1.0.0", After: "1.1.0"})
 	if row.Status != agents.StatusUpdating || row.After != "1.1.0" || row.Start != start {
-		t.Fatalf("start row = %+v", row)
+		t.Fatalf("started row = %+v", row)
 	}
-
-	// finish -> final status + duration.
-	ApplyEvent(&row, Event{Phase: agents.PhaseFinish, Status: agents.StatusUpdated, Before: "1.0.0", After: "1.1.0", Duration: 3 * time.Second})
-	if row.Status != agents.StatusUpdated || row.Duration != 3*time.Second {
-		t.Fatalf("finish row = %+v", row)
+	ApplyEvent(&row, Event{Phase: agents.PhaseFinish, Status: agents.StatusFailed, Reason: agents.ReasonCanceled, Duration: 3 * time.Second})
+	if row.Status != StatusCanceled || row.Note != "" || row.Duration != 3*time.Second {
+		t.Fatalf("canceled row = %+v", row)
 	}
 }
 
-func TestRenderFrameBootVsDashboard(t *testing.T) {
-	r := &Renderer{Width: 200, UseColor: false, UseUnicode: false}
-	start := time.Now()
-
-	// detected < total and no visible row yet -> boot line only.
-	rows := []Row{{Name: "a", Visible: false}, {Name: "b", Visible: false}}
-	boot := r.RenderFrame(rows, 1, start, false, 0, 2)
-	if !strings.Contains(boot, "detecting 0/2") {
-		t.Fatalf("boot frame missing 'detecting 0/2': %q", boot)
+func TestFrameStatusLine(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(boot, "\na ") {
-		t.Fatalf("boot frame should not render rows: %q", boot)
-	}
+	defer null.Close()
+	r := &Renderer{Out: null}
+	rows := []Row{{Name: "a"}, {Name: "b"}}
 
-	// detected < total with a visible row -> dashboard, still advertising detection.
-	rows[0].Visible = true
-	rows[0].Status = agents.StatusPending
-	dash := r.RenderFrame(rows, 1, start, false, 1, 2)
-	if !strings.Contains(dash, "uca") || !strings.Contains(dash, "detecting 1/2") {
-		t.Fatalf("partial dashboard = %q", dash)
+	if boot := r.Frame(rows, time.Now(), 0); len(boot) != 1 || !strings.Contains(boot[0], "detecting 0/2") {
+		t.Fatalf("boot frame = %q", boot)
 	}
-
-	// all detected -> dashboard with no detecting suffix.
-	full := r.RenderFrame(rows, 1, start, false, 2, 2)
-	if strings.Contains(full, "detecting") {
-		t.Fatalf("full dashboard should not show 'detecting': %q", full)
+	rows[0] = Row{Name: "a", Visible: true, Status: agents.StatusUpdated}
+	rows[1] = Row{Name: "b", Visible: true, Status: agents.StatusPending}
+	frame := r.Frame(rows, time.Now(), 2)
+	if len(frame) != 4 || !strings.Contains(frame[3], "1/2 done") {
+		t.Fatalf("frame = %q, want two rows, a gap, and 1/2 done", frame)
 	}
 }
 
-func TestFitLineCellWidth(t *testing.T) {
-	for _, tc := range []struct {
-		width      int
-		text, want string
-	}{
-		{2, "tester", ".."},
-		{5, "👩‍💻test", "👩‍💻..."},
-		{5, "測試ab", "測..."},
-		{4, "e\u0301test", "e\u0301..."},
-	} {
-		r := Renderer{Width: tc.width}
-		if got := r.fitLine(tc.text); got != tc.want {
-			t.Errorf("fitting %q into %d cells: got %q, want %q", tc.text, tc.width, got, tc.want)
-		}
-	}
-}
-
-func TestFormatRowColorsOnlyVisibleIcon(t *testing.T) {
-	r := Renderer{Width: 40, UseColor: true}
-	row := Row{Name: "測試", Status: agents.StatusDryRun}
-	if got := r.formatRow(row, 6, false); !strings.HasPrefix(got, "測試   \x1b[35mdr\x1b[0m ") {
-		t.Errorf("icon misaligned after wide name: %q", got)
-	}
-	r.Width = 8
-	row.Name = "droid"
-	if got := r.formatRow(row, 5, false); got != "droid..." {
-		t.Errorf("truncated icon colored the name: %q", got)
-	}
-	row.Status = agents.StatusPending
-	r.Width = 9
-	if got := r.formatRow(row, 5, false); got != "droid ..." {
-		t.Errorf("truncated pending icon colored the ellipsis: %q", got)
-	}
-}
-
-func TestSpinnerGlyphHandlesNegativeElapsed(t *testing.T) {
-	if got := spinnerGlyph(-5*time.Second, true); got == "" {
-		t.Fatal("spinnerGlyph(negative, unicode) returned empty")
-	}
-	if got := spinnerGlyph(-5*time.Second, false); got == "" {
-		t.Fatal("spinnerGlyph(negative, ascii) returned empty")
-	}
-}
-
-func TestFitLineSanitizesControlCharsAndANSI(t *testing.T) {
-	r := Renderer{Width: 16, UseUnicode: true}
-	got := r.fitLine("\x1b[32magent\t1.0\r\nnoise\x1b[0m")
-	if strings.ContainsAny(got, "\x1b\t\r\n") {
-		t.Fatalf("fitLine leaked control/ANSI chars: %q", got)
-	}
-	if w := runewidth.StringWidth(got); w != 16 {
-		t.Fatalf("fitLine width = %d, want 16 (%q)", w, got)
-	}
-	// Narrow CJK/emoji widths never exceed renderer width.
-	for _, width := range []int{1, 2, 3, 5, 10, 20} {
-		r := Renderer{Width: width, UseUnicode: true}
-		out := r.fitLine("測試エージェント 👩‍💻 \x1b[31m1.2.3\x1b[0m")
-		if w := runewidth.StringWidth(out); w != width {
-			t.Errorf("width=%d: got cell width %d (%q)", width, w, out)
-		}
-	}
-}
-
-func TestDryRunDashboardLayout(t *testing.T) {
-	rows := []Row{
-		{Name: "one", Visible: true, Status: agents.StatusUnchanged, Before: "1.0.0"},
-		{Name: "two", Visible: true, Status: agents.StatusDryRun, Before: "1.0.0"},
-	}
-	r := Renderer{Width: 80, DryRun: true}
-	lines := strings.Split(r.RenderFrame(rows, 3, time.Now(), false, 2, 2), "\n")
-	if strings.Index(lines[2], "1.0.0") != strings.Index(lines[3], "1.0.0") {
-		t.Errorf("ASCII preview columns misaligned: %q", lines)
-	}
-	r.Width = 24
-	if got := r.RenderFrame(rows, 3, time.Now(), false, 2, 2); !strings.Contains(got, "dry-run:1") {
-		t.Errorf("narrow header lost planned count: %q", got)
+func TestSpinnerHandlesNegativeElapsed(t *testing.T) {
+	if unicode.spinner(-5*time.Second) == "" || plain.spinner(-5*time.Second) == "" {
+		t.Fatal("spinner(negative) returned empty")
 	}
 }
