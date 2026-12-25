@@ -21,13 +21,6 @@ import (
 	"golang.org/x/term"
 )
 
-const (
-	dryRunPreviewBudget = 12 * time.Second
-	resolveConcurrency  = 32
-)
-
-const versionCmdTimeout = 10 * time.Second
-
 // verCache memoizes version-command output across runs. A stable shim can
 // point at a new installation, so always refresh after a mutation.
 var verCache *vercache.Cache
@@ -113,8 +106,12 @@ func (w *agentWork) emit(events chan<- updateEvent, phase string) {
 func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.Env, opts options, events chan<- updateEvent) []result {
 	works := make([]agentWork, len(selected))
 	if opts.DryRun {
-		previewCtx, cancel := context.WithTimeout(ctx, dryRunPreviewBudget)
-		defer cancel()
+		previewCtx := ctx
+		if opts.Timeout > 0 {
+			var cancel context.CancelFunc
+			previewCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+			defer cancel()
+		}
 		tasks := plan(previewCtx, selected, env, works, events, nil)
 		preview(previewCtx, tasks, env, opts, events)
 	} else {
@@ -133,11 +130,8 @@ func runAllWithEvents(ctx context.Context, selected []agents.Agent, env *detect.
 func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works []agentWork, events chan<- updateEvent, early chan<- updateTask) []updateTask {
 	remaining := make([]*agentWork, len(works))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, resolveConcurrency)
 	for i, a := range selected {
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
 			w := &works[i]
 			w.index = i
 			if ctx.Err() == nil {
@@ -148,10 +142,10 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 				w.res.Status = agents.StatusSkipped
 				w.res.Reason = w.Reason
 				switch {
-				case errors.Is(ctx.Err(), context.Canceled):
+				case errors.Is(ctx.Err(), context.Canceled) || w.Reason == agents.ReasonCanceled:
 					// The user interrupted detection, so its verdict means nothing.
-					// A dry run also gets here past its time budget: that verdict
-					// stands.
+					// A dry run also gets here past an explicit --timeout: that
+					// verdict stands.
 					w.res.Reason = agents.ReasonCanceled
 				case w.res.Reason == "":
 					w.res.Reason = agents.ReasonMissing
@@ -241,12 +235,9 @@ func prepare(ctx context.Context, task updateTask, env *detect.Env, opts options
 	for _, w := range task {
 		wg.Go(func() {
 			var latest string
-			if opts.DryRun && (agentspec.IsNodeKind(w.Method) || w.Method == agents.KindVSCode) {
+			if (opts.DryRun && (agentspec.IsNodeKind(w.Method) || w.Method == agents.KindVSCode)) ||
+				(events != nil && agentspec.IsNodeKind(w.Method)) {
 				latest = w.Latest(ctx, env)
-			} else if events != nil && agentspec.IsNodeKind(w.Method) {
-				previewCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				latest = w.Latest(previewCtx, env)
-				cancel()
 			}
 			w.res.Before = <-w.before
 			w.res.After = version.FormatWithToken(w.res.Before, latest)
@@ -498,7 +489,10 @@ func runVersionCmd(ctx context.Context, args []string, useCache, refresh bool) s
 			return v
 		}
 	}
-	out, code, _, _ := runner.Run(ctx, args, versionCmdTimeout)
+	out, code, _, _ := runner.Run(ctx, args, 0)
+	if ctx.Err() != nil {
+		return ""
+	}
 	var v string
 	if code == 0 {
 		v = version.ParseOutput(out)

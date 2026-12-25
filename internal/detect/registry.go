@@ -3,14 +3,12 @@ package detect
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/chhoumann/uca/internal/version"
 )
@@ -24,7 +22,7 @@ import (
 
 const defaultNpmRegistry = "https://registry.npmjs.org"
 
-var registryHTTPClient = &http.Client{Timeout: 5 * time.Second}
+var registryHTTPClient = &http.Client{}
 
 // npmRegistryConfig resolves the registry URL(s) the way npm does for the
 // subset that matters here: the npm_config_registry environment variable and
@@ -114,14 +112,10 @@ func fetchRegistryLatest(ctx context.Context, registry, pkg, spec string) string
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return ""
-	}
 	var manifest struct {
 		Version string `json:"version"`
 	}
-	if err := json.Unmarshal(body, &manifest); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&manifest); err != nil {
 		return ""
 	}
 	v := strings.TrimSpace(manifest.Version)

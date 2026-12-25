@@ -66,3 +66,28 @@ func TestRunEmptyArgsDoesNotPanic(t *testing.T) {
 		t.Fatalf("RunStdout([\"\"]) = code %d, err %v; want code 1 and error", code, err)
 	}
 }
+
+func TestRunOrphanedGrandchildDoesNotHangOrDropOutput(t *testing.T) {
+	start := time.Now()
+	out, code, _, err := Run(context.Background(), []string{"sh", "-c", "sleep 30 & echo done"}, 0)
+	if err != nil || code != 0 {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out)
+	}
+	if strings.TrimSpace(out) != "done" {
+		t.Fatalf("out = %q, want %q", out, "done\n")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("orphaned grandchild delayed return: took %s", elapsed)
+	}
+}
+
+func TestRunDrainsLargeOutput(t *testing.T) {
+	out, code, _, err := Run(context.Background(), []string{"sh", "-c", "awk 'BEGIN { for (i=0; i<4000; i++) printf \"%064d\\n\", i }'"}, 0)
+	if err != nil || code != 0 {
+		t.Fatalf("code=%d err=%v", code, err)
+	}
+	const wantBytes = 4000 * 65
+	if len(out) != wantBytes {
+		t.Fatalf("len(out) = %d, want %d", len(out), wantBytes)
+	}
+}

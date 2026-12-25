@@ -115,7 +115,14 @@ func main() {
 		return
 	}
 
-	env := detect.New(ctx)
+	runCtx := ctx
+	if (opts.Check || opts.DryRun) && opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+
+	env := detect.New(runCtx)
 	// Kick off the detection loaders the selected agents can need (they run
 	// concurrently and dedupe with on-demand callers). Without this, the resolver
 	// goroutines all walk the managers in the same order and the once-guarded
@@ -128,10 +135,10 @@ func main() {
 	// commands for agents provably already at latest. Skip when the relevant
 	// manager/CLI isn't present so we don't fire unused network requests.
 	if env.HasAnyNodeManager() {
-		env.PrefetchLatest(ctx, nodePackages(selected))
+		env.PrefetchLatest(runCtx, nodePackages(selected))
 	}
 	if env.CodeCmd() != "" {
-		env.PrefetchMarketplaceLatest(ctx, extensionIDs(selected))
+		env.PrefetchMarketplaceLatest(runCtx, extensionIDs(selected))
 	}
 
 	verCache = vercache.Open()
@@ -140,7 +147,7 @@ func main() {
 
 	if opts.Check {
 		var checkResults []checkResult
-		check := func() { checkResults = runCheck(ctx, selected, env) }
+		check := func() { checkResults = runCheck(runCtx, selected, env) }
 		if uiEnabled {
 			ui.NewRenderer(os.Stdout).Spin(fmt.Sprintf("checking %d agents", len(selected)), check)
 		} else {
@@ -164,7 +171,7 @@ func main() {
 		return
 	}
 
-	results := runAll(ctx, selected, env, opts, uiEnabled)
+	results := runAll(runCtx, selected, env, opts, uiEnabled)
 	verCache.Save() // best-effort; a failed save just re-runs version reads next time
 
 	switch {
@@ -204,7 +211,7 @@ func flagSet(opts *options) *flag.FlagSet {
 	fs.BoolVar(&opts.Parallel, "parallel", false, "")
 	fs.BoolVar(&opts.Serial, "serial", false, "")
 	fs.BoolVar(&opts.Safe, "safe", false, "")
-	fs.DurationVar(&opts.Timeout, "timeout", 15*time.Minute, "")
+	fs.DurationVar(&opts.Timeout, "timeout", 0, "")
 	fs.IntVar(&opts.Concurrency, "concurrency", 0, "")
 	fs.BoolVar(&opts.Verbose, "v", false, "")
 	fs.BoolVar(&opts.Verbose, "verbose", false, "")

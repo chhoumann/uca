@@ -6,6 +6,8 @@
 package agentspec
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -71,6 +73,7 @@ type Env interface {
 	CodeCmd() string
 	VscodeHas(extID string) bool
 	HelpMatches(binary, contains string) bool
+	Err() error
 }
 
 // Resolved is the outcome of resolving an agent against the environment: the
@@ -117,6 +120,9 @@ type resolver struct {
 // Resolve tries strategies in order. Only unpinned, generated node commands
 // can be replaced by a single @latest install.
 func Resolve(agent agents.Agent, env Env) Resolved {
+	if errors.Is(env.Err(), context.Canceled) {
+		return Resolved{Reason: agents.ReasonCanceled, Detail: "detection canceled"}
+	}
 	r := resolver{agent: agent, env: env}
 	for _, s := range agent.Strategies {
 		spec, ok := kinds[s.Kind]
@@ -125,6 +131,9 @@ func Resolve(agent agents.Agent, env Env) Resolved {
 		}
 		res := spec.resolve(&r, s)
 		if res.Cmd == nil && res.Pkg == "" {
+			if errors.Is(env.Err(), context.Canceled) {
+				return Resolved{Reason: agents.ReasonCanceled, Detail: "detection canceled"}
+			}
 			continue
 		}
 		res.Method = s.Kind
@@ -133,6 +142,9 @@ func Resolve(agent agents.Agent, env Env) Resolved {
 			res.Batchable = len(s.Command) == 0 && strings.TrimSpace(s.Version) == ""
 		}
 		return res
+	}
+	if errors.Is(env.Err(), context.Canceled) {
+		return Resolved{Reason: agents.ReasonCanceled, Detail: "detection canceled"}
 	}
 	if r.codeMissing {
 		return Resolved{Reason: agents.ReasonMissingCode, Detail: "VS Code CLI not found (code/codium/code-insiders)"}

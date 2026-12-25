@@ -5,8 +5,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
+	"github.com/chhoumann/uca/internal/detect"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -146,5 +148,19 @@ func TestQuietCheckSummaryOnly(t *testing.T) {
 	})
 	if out != "outdated: two\n" {
 		t.Fatalf("quiet check printed per-agent details: %q", out)
+	}
+}
+
+func TestRunCheckTimeoutSurfacesUnknownNotMissing(t *testing.T) {
+	_, _ = fakePathEnv(t, map[string]string{
+		"npm": "#!/bin/sh\nexec /bin/sleep 30\n",
+		"one": "#!/bin/sh\necho 1.0.0\n",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	env := detect.New(ctx)
+	res := runCheck(ctx, nodeTestAgents()[:1], env)[0]
+	if res.State != checkUnknown || res.Reason != "timeout" {
+		t.Fatalf("state=%q reason=%q, want unknown/timeout", res.State, res.Reason)
 	}
 }

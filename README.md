@@ -130,7 +130,7 @@ Run
       --serial          update agents one at a time
       --safe            one at a time, or N at a time with --concurrency N
       --concurrency N   run at most N updates at once (default 0, no limit)
-      --timeout TIME    stop an update after this long (default 15m, 0 never)
+      --timeout TIME    stop after this long (default 0, no limit)
 
 Output
       --explain         also show how each agent was found
