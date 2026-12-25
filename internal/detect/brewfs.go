@@ -28,7 +28,10 @@ func (e *Env) BrewLatest(ctx context.Context, formula string) string {
 	if v := tapFormulaVersion(brewTapsDirs(), formula); v != "" {
 		return v
 	}
-	out, exitCode, _, _ := runner.RunStdout(ctx, []string{"brew", "info", "--json=v2", formula}, latestVersionCmdTimeout)
+	if ctx.Err() != nil {
+		return ""
+	}
+	out, exitCode, _, _ := runner.RunStdout(ctx, []string{"brew", "info", "--json=v2", formula}, 0)
 	if exitCode != 0 {
 		return ""
 	}

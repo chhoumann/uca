@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -67,10 +66,6 @@ func queryMarketplaceLatest(ctx context.Context, extID string) string {
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return ""
-	}
 	var result struct {
 		Results []struct {
 			Extensions []struct {
@@ -84,7 +79,7 @@ func queryMarketplaceLatest(ctx context.Context, extID string) string {
 			} `json:"extensions"`
 		} `json:"results"`
 	}
-	if json.Unmarshal(data, &result) != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return ""
 	}
 	if len(result.Results) == 0 || len(result.Results[0].Extensions) == 0 {

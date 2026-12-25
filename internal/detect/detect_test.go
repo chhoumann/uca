@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
@@ -233,5 +234,44 @@ func TestLastNonEmptyLineSkipsBanners(t *testing.T) {
 	out := "warning: something\r\n/home/user/.yarn/bin\n\n"
 	if got := lastNonEmptyLine(out); got != "/home/user/.yarn/bin" {
 		t.Fatalf("lastNonEmptyLine = %q, want /home/user/.yarn/bin", got)
+	}
+}
+
+func TestDetectCancellationSurfacesSeparatelyFromMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script PATH fixtures are POSIX-only")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "agent"), []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("UCA_NO_REGISTRY_HTTP", "1")
+	t.Setenv("HOME", t.TempDir())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	env := New(ctx)
+
+	agent := agents.Agent{
+		Name:   "cursor",
+		Binary: "cursor-agent",
+		Strategies: []agents.UpdateStrategy{{
+			Kind:         agents.KindNative,
+			Binary:       "agent",
+			Command:      []string{"agent", "update"},
+			HelpContains: "Cursor Agent",
+		}},
+	}
+	start := time.Now()
+	resolved := agentspec.Resolve(agent, env)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Resolve did not stop promptly on cancellation: took %s", elapsed)
+	}
+	if env.Err() != context.Canceled {
+		t.Fatalf("env.Err() = %v, want context.Canceled", env.Err())
+	}
+	if resolved.Cmd != nil || resolved.Reason != agents.ReasonCanceled {
+		t.Fatalf("resolved = %#v, want nil Cmd and Reason=%q (not missing)", resolved, agents.ReasonCanceled)
 	}
 }

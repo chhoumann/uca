@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"time"
 )
@@ -20,13 +21,6 @@ const (
 	ExitCodeTimeout  = 124
 	ExitCodeCanceled = 130
 )
-
-// waitDelay bounds how long Wait blocks after a command's context is canceled
-// (timeout/SIGINT) or after the process exits while a child still holds an output
-// pipe open. Without it, a single orphaned grandchild (e.g. a `sleep` spawned by
-// an update script) keeps the pipe open and makes --timeout and Ctrl-C
-// effectively non-responsive.
-const waitDelay = 5 * time.Second
 
 // Run executes a command capturing combined stdout+stderr.
 func Run(ctx context.Context, args []string, timeout time.Duration) (string, int, time.Duration, error) {
@@ -56,21 +50,52 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 	}
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if combined {
-		cmd.Stderr = &out
-	} else {
-		cmd.Stderr = io.Discard
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return "", 1, time.Since(start), err
 	}
-	cmd.WaitDelay = waitDelay
+	defer pr.Close()
+
+	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
+	// Connecting Stdout (and optionally Stderr) directly to an *os.File pipe
+	// lets Wait return as soon as the direct child exits, while our reader
+	// drains buffered output cleanly without an arbitrary WaitDelay cutoff.
+	cmd.Stdout = pw
+	if combined {
+		cmd.Stderr = pw
+	}
 	configureProcessGroup(cmd)
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		duration := time.Since(start)
+		code := classify(cmdCtx, ctx, err)
+		trace(args, start, duration, code)
+		return "", code, duration, err
+	}
+	_ = pw.Close()
+
+	var out bytes.Buffer
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		_, _ = io.Copy(&out, pr)
+	}()
+
+	err = cmd.Wait()
+	select {
+	case <-copyDone:
+	default:
+		// If a grandchild in the child's process group inherited the write end
+		// of the pipe, terminate the remaining group so the pipe reaches EOF
+		// after all buffered bytes written by the child are drained.
+		cleanupProcessGroup(cmd)
+		<-copyDone
+	}
+
 	duration := time.Since(start)
 	code := 0
 	if err != nil {
-		code = classify(cmdCtx, ctx, cmd, err)
+		code = classify(cmdCtx, ctx, err)
 	}
 	trace(args, start, duration, code)
 	if code == 0 {
@@ -81,17 +106,13 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 
 // classify maps a finished command's error to an exit code, preferring the
 // context state (a SIGKILL'd child surfaces as an ExitError, not a context
-// error). Returns 0 when the command effectively succeeded (e.g. a WaitDelay
-// expiry after a clean exit).
-func classify(cmdCtx, ctx context.Context, cmd *exec.Cmd, err error) int {
+// error).
+func classify(cmdCtx, ctx context.Context, err error) int {
 	if cmdCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
 		return ExitCodeTimeout
 	}
 	if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
 		return ExitCodeCanceled
-	}
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
-		return 0
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return exitErr.ExitCode()

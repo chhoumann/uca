@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/detect"
@@ -35,11 +34,6 @@ type checkResult struct {
 	Explain string
 }
 
-const (
-	checkConcurrency = 32
-	checkBudget      = 15 * time.Second
-)
-
 // compareVersions decides an agent's check state. It treats "current >= latest"
 // as up-to-date (so a build that is newer than the published latest is not
 // falsely flagged) and only "current strictly older than latest" as outdated.
@@ -63,38 +57,41 @@ func compareVersions(current, latest string) checkState {
 
 // runCheck resolves every selected agent and compares its installed version to
 // the latest available one, without changing anything. Lookups run concurrently
-// under a shared budget.
+// under the caller's context.
 func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []checkResult {
 	results := make([]checkResult, len(selected))
-	checkCtx, cancel := context.WithTimeout(ctx, checkBudget)
-	defer cancel()
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, checkConcurrency)
 	for i, agent := range selected {
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			resolved, current := resolveWithVersion(checkCtx, agent, env)
+			resolved, current := resolveWithVersion(ctx, agent, env)
 			res := checkResult{Agent: agent, Method: resolved.Method, Explain: resolved.Detail}
 			if resolved.Cmd == nil {
 				res.State = checkMissing
 				res.Reason = resolved.Reason
 				switch {
-				case errors.Is(ctx.Err(), context.Canceled):
+				case errors.Is(ctx.Err(), context.Canceled) || resolved.Reason == agents.ReasonCanceled:
 					// The user interrupted detection, so its verdict means nothing.
 					res.State = checkUnknown
 					res.Reason = agents.ReasonCanceled
+				case errors.Is(ctx.Err(), context.DeadlineExceeded):
+					res.State = checkUnknown
+					res.Reason = "timeout"
 				case res.Reason == "":
 					res.Reason = agents.ReasonMissing
 				}
 				results[i] = res
 				return
 			}
-			res.Latest = resolved.Latest(checkCtx, env)
+			res.Latest = resolved.Latest(ctx, env)
 			res.Current = <-current
 			res.State = compareVersions(res.Current, res.Latest)
-			if res.State == checkUnknown && errors.Is(ctx.Err(), context.Canceled) {
-				res.Reason = agents.ReasonCanceled
+			if res.State == checkUnknown {
+				switch {
+				case errors.Is(ctx.Err(), context.Canceled):
+					res.Reason = agents.ReasonCanceled
+				case errors.Is(ctx.Err(), context.DeadlineExceeded):
+					res.Reason = "timeout"
+				}
 			}
 			results[i] = res
 		})

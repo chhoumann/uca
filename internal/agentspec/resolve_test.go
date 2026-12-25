@@ -1,6 +1,7 @@
 package agentspec
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -26,6 +27,7 @@ type fakeEnv struct {
 	code      string
 	vscodeSet map[string]bool
 	help      map[string]bool // key: binary+"|"+contains
+	err       error
 }
 
 func (f fakeEnv) NodePackageForBinary(n string) string          { return f.pkgForBin[n] }
@@ -48,6 +50,7 @@ func (f fakeEnv) HelpMatches(b, c string) bool {
 	}
 	return f.help[b+"|"+c]
 }
+func (f fakeEnv) Err() error { return f.err }
 
 func agentByName(t *testing.T, name string) agents.Agent {
 	t.Helper()
@@ -297,5 +300,12 @@ func TestResolveOpenCodeFindsAlternativePackageWithoutBinary(t *testing.T) {
 	got := Resolve(agentByName(t, "opencode"), env)
 	if got.Pkg != "@opencode/cli" {
 		t.Fatalf("resolved = %#v", got)
+	}
+}
+
+func TestResolveCanceledEnvSurfacesCanceledNotMissing(t *testing.T) {
+	r := Resolve(agentByName(t, "amp"), fakeEnv{err: context.Canceled})
+	if r.Cmd != nil || r.Reason != agents.ReasonCanceled {
+		t.Fatalf("Resolve on canceled env = %#v, want Reason=%q", r, agents.ReasonCanceled)
 	}
 }

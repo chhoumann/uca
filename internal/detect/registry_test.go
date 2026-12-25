@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -252,5 +253,34 @@ func TestRegistryForPackageHonorsUppercaseEnvVar(t *testing.T) {
 	reg, ok := New(context.Background()).registryForPackage("pkg")
 	if !ok || reg != "https://upper.example.com" {
 		t.Fatalf("registryForPackage = %q,%v want https://upper.example.com,true", reg, ok)
+	}
+}
+
+func TestFetchRegistryLatestLargePayload(t *testing.T) {
+	padding := strings.Repeat("a", (1<<20)+64*1024)
+	body := `{"name":"big-pkg","readme":"` + padding + `","version":"9.8.7"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	if got := fetchRegistryLatest(context.Background(), srv.URL, "big-pkg", ""); got != "9.8.7" {
+		t.Fatalf("fetchRegistryLatest (>1 MiB payload) = %q, want 9.8.7 (response must not be truncated at 1 MiB)", got)
+	}
+}
+
+func TestQueryMarketplaceLatestLargePayload(t *testing.T) {
+	padding := strings.Repeat("b", (1<<20)+64*1024)
+	body := `{"results":[{"extensions":[{"shortDescription":"` + padding + `","versions":[{"version":"4.2.0","properties":[]}]}]}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	old := marketplaceURL
+	marketplaceURL = srv.URL
+	defer func() { marketplaceURL = old }()
+
+	if got := queryMarketplaceLatest(context.Background(), "pub.big-ext"); got != "4.2.0" {
+		t.Fatalf("queryMarketplaceLatest (>1 MiB payload) = %q, want 4.2.0 (response must not be truncated at 1 MiB)", got)
 	}
 }

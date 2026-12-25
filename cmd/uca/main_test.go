@@ -67,8 +67,8 @@ func TestApplyEnvDefaultsIgnoresInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if opts.Timeout != 15*time.Minute {
-		t.Fatalf("invalid UCA_TIMEOUT should keep the default 15m; got %v", opts.Timeout)
+	if opts.Timeout != 0 {
+		t.Fatalf("invalid UCA_TIMEOUT should keep the default 0; got %v", opts.Timeout)
 	}
 }
 

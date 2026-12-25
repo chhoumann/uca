@@ -8,3 +8,5 @@ import "os/exec"
 // works differently and the release targets are darwin/linux. exec's default
 // context cancellation (kill the child) is used as-is.
 func configureProcessGroup(cmd *exec.Cmd) {}
+
+func cleanupProcessGroup(cmd *exec.Cmd) {}

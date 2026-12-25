@@ -26,3 +26,13 @@ func configureProcessGroup(cmd *exec.Cmd) {
 		return nil
 	}
 }
+
+// cleanupProcessGroup kills any remaining processes in the child's process
+// group after the direct child has exited so orphaned grandchildren cannot hold
+// inherited output pipes open.
+func cleanupProcessGroup(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
