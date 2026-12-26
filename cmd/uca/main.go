@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -65,7 +66,19 @@ type result struct {
 	Hint          string
 }
 
+// buildVersion is set by release builds (see .goreleaser.yaml).
 var buildVersion = "dev"
+
+// versionString is what --version prints. `go install <module>@<version>` cannot
+// set buildVersion, but Go records the version it downloaded. A build from a
+// checkout can carry a version too, taken from the nearest tag; only a download
+// has a checksum.
+func versionString(info *debug.BuildInfo) string {
+	if buildVersion != "dev" || info == nil || info.Main.Sum == "" {
+		return buildVersion
+	}
+	return strings.TrimPrefix(info.Main.Version, "v")
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -81,7 +94,8 @@ func main() {
 		return
 	}
 	if opts.Version {
-		fmt.Fprintln(os.Stdout, buildVersion)
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(os.Stdout, versionString(info))
 		return
 	}
 	if err := validateOptions(opts); err != nil {
