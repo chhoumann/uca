@@ -193,7 +193,7 @@ func main() {
 	if ctx.Err() == context.Canceled {
 		os.Exit(130)
 	}
-	if hasFailures(results) {
+	if !opts.DryRun && hasFailures(results) {
 		os.Exit(1)
 	}
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -260,7 +261,7 @@ func TestUsageErrorIsShort(t *testing.T) {
 }
 
 // --timeout also bounds what uca looks up around the updates. One agent's stuck
-// lookup costs that lookup only: every update here still runs and succeeds.
+// lookup costs that lookup only: every update that uca can name still runs.
 func TestTimeoutCoversLookups(t *testing.T) {
 	dir := fakeMachine(t)
 	const hang = "exec /bin/sleep 8"
@@ -301,12 +302,92 @@ func TestTimeoutCoversLookups(t *testing.T) {
 		"claude: updated 2.1.353 -> 2.1.354\n" +
 		"codex: unchanged 0.178.1\n" +
 		"droid: updated version unknown\n" +
-		"cursor: skipped (missing)\n" +
-		"updated: claude droid\nunknown: amp\nunchanged: codex\nskipped (missing): cursor\n"
-	if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != want {
-		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, got, want)
+		"cursor: skipped (timeout)\n" +
+		"updated: claude droid\nunknown: amp\nunchanged: codex\nskipped (timeout): cursor\n"
+	if got := timeRe.ReplaceAllString(out, ""); code != 1 || got != want {
+		t.Fatalf("exit %d, output:\n%s\nwant exit 1 and:\n%s", code, got, want)
 	}
 	if got := string(mustRead(t, installed)); got != "install -g @openai/codex@latest\n" {
 		t.Fatalf("npm ran %q", got)
+	}
+}
+
+// slowly is a fake command that answers, but not within a --timeout of 1s.
+func slowly(answer string) string { return "/bin/sleep 3; " + answer }
+
+// The listing that would say who owns the agent is slower than --timeout. uca
+// must not fall through to another way of updating it: that could install a
+// second copy.
+func TestTimeoutDoesNotChangeUpdateMethod(t *testing.T) {
+	for _, tc := range []struct {
+		agent   string
+		listing string            // the lookup that is too slow
+		scripts map[string]string // on top of a fake npm whose bin dir holds the agent
+	}{
+		{agent: "copilot", listing: "brew list --formula --versions", scripts: map[string]string{"brew": slowly("echo copilot-cli 0.9.0")}},
+		{agent: "codex", listing: "npm list -g --depth=0 --json", scripts: map[string]string{
+			"npm":  "case \"$1\" in prefix) echo \"${PATH%/bin}\" ;; list) " + slowly("echo '{\"dependencies\":{\"@openai/codex\":{}}}'") + " ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac",
+			"pnpm": "case \"$1\" in bin) echo \"$PATH\" ;; list) echo '[{\"dependencies\":{\"@openai/codex\":{}}}]' ;; *) echo \"pnpm $*\" >> \"$PATH/ran\" ;; esac"}},
+		{agent: "droid", listing: "npm list -g --depth=0 --json", scripts: map[string]string{
+			"npm": "case \"$1\" in prefix) echo /nowhere ;; list) " + slowly("echo '{\"dependencies\":{\"droid\":{}}}'") + " ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac"}},
+	} {
+		for _, mode := range []struct {
+			args, want string
+			code       int
+		}{
+			{"--explain", "AGENT: skipped (timeout)\n  info: `LISTING` ran out of time, so uca cannot tell how to update it\nskipped (timeout): AGENT\n", 1},
+			{"--dry-run", "AGENT: skipped (timeout)\nskipped (timeout): AGENT\n", 0},
+			{"--check", "AGENT  unknown (timeout)\nunknown: AGENT\n", 0},
+		} {
+			if mode.args != "--explain" && tc.agent != "copilot" {
+				continue // the modes share the resolver
+			}
+			t.Run(tc.agent+" "+mode.args, func(t *testing.T) {
+				fakeMachine(t)
+				dir := filepath.Join(t.TempDir(), "bin")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir)
+				scripts := map[string]string{
+					"npm":    "case \"$1\" in prefix) echo \"${PATH%/bin}\" ;; list) echo '{}' ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac",
+					tc.agent: "case \"$1\" in --version) echo 0.9.0 ;; *) echo \"" + tc.agent + " $*\" >> \"$PATH/ran\" ;; esac",
+				}
+				maps.Copy(scripts, tc.scripts)
+				for name, body := range scripts {
+					writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+				}
+				code, out, _ := runUCA(t, "--timeout 1s --only "+tc.agent+" "+mode.args)
+				if ran, err := os.ReadFile(filepath.Join(dir, "ran")); err == nil {
+					t.Fatalf("uca guessed how to update %s and ran %q", tc.agent, ran)
+				}
+				want := strings.NewReplacer("AGENT", tc.agent, "LISTING", tc.listing).Replace(mode.want)
+				if code != mode.code || out != want {
+					t.Fatalf("exit %d, want %d; output:\n%s\nwant:\n%s", code, mode.code, out, want)
+				}
+			})
+		}
+	}
+}
+
+// Each lookup has the whole limit to itself. Together these take longer than
+// it, and the current codex must still be recognized as current.
+func TestSlowVersionLeavesTimeForLatest(t *testing.T) {
+	dir := fakeMachine(t)
+	pkgDir := filepath.Join(dir, "lib", "node_modules", "@openai", "codex")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"0.179.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, dir, "codex", "#!/bin/sh\n/bin/sleep 1.2; echo 0.179.0\n")
+	writeExec(t, dir, "npm", "#!/bin/sh\ncase \"$1\" in prefix) echo '"+dir+"' ;; view) /bin/sleep 1.2; echo 0.179.0 ;; install) : > '"+dir+"/installed' ;; esac\n")
+	code, out, _ := runUCA(t, "--timeout 2s --only codex")
+	if fileExists(filepath.Join(dir, "installed")) {
+		t.Fatalf("uca reinstalled a current codex; output:\n%s", out)
+	}
+	if code != 0 || out != "codex: unchanged 0.179.0\nunchanged: codex\n" {
+		t.Fatalf("exit %d, output %q", code, out)
 	}
 }

@@ -34,6 +34,12 @@ type checkResult struct {
 	Explain string
 }
 
+// undetected reports whether time ran out before it was clear how the agent was
+// installed. With a method, only its latest version is unknown.
+func (r checkResult) undetected() bool {
+	return r.Reason == agents.ReasonTimeout && r.Method == ""
+}
+
 // compareVersions decides an agent's check state. It treats "current >= latest"
 // as up-to-date (so a build that is newer than the published latest is not
 // falsely flagged) and only "current strictly older than latest" as outdated.
@@ -73,9 +79,8 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 					// The user interrupted detection, so its verdict means nothing.
 					res.State = checkUnknown
 					res.Reason = agents.ReasonCanceled
-				case errors.Is(ctx.Err(), context.DeadlineExceeded):
+				case res.Reason == agents.ReasonTimeout:
 					res.State = checkUnknown
-					res.Reason = "timeout"
 				case res.Reason == "":
 					res.Reason = agents.ReasonMissing
 				}
@@ -90,7 +95,7 @@ func runCheck(ctx context.Context, selected []agents.Agent, env *detect.Env) []c
 				case errors.Is(ctx.Err(), context.Canceled):
 					res.Reason = agents.ReasonCanceled
 				case errors.Is(ctx.Err(), context.DeadlineExceeded):
-					res.Reason = "timeout"
+					res.Reason = agents.ReasonTimeout
 				}
 			}
 			results[i] = res
@@ -132,6 +137,9 @@ func printCheck(results []checkResult, unknown []string, opts options) {
 			missing = append(missing, res.Agent.Name)
 		default: // unknown
 			detail = fmt.Sprintf("unknown (%s)", versionChange(res.Current, res.Current))
+			if res.undetected() {
+				detail = fmt.Sprintf("unknown (%s)", res.Reason)
+			}
 			unknownCnt = append(unknownCnt, res.Agent.Name)
 		}
 		if opts.Quiet {

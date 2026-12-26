@@ -51,7 +51,12 @@ var kinds = map[agents.Kind]kindSpec{
 		lock:     agents.KindBrew,
 		prewarm:  func(n *PrewarmNeeds) { n.Brew = true },
 		resolve: func(r *resolver, s agents.UpdateStrategy) Resolved {
-			if !r.env.HasBrew() || !r.env.BrewHas(s.Package) {
+			if !r.env.HasBrew() {
+				return Resolved{}
+			}
+			if has, err := r.env.BrewHas(s.Package); err != nil {
+				return unknown(err)
+			} else if !has {
 				return Resolved{}
 			}
 			return Resolved{Cmd: []string{"brew", "upgrade", s.Package}, Detail: fmt.Sprintf("brew formula %s installed", s.Package), Pkg: s.Package}
@@ -65,7 +70,12 @@ var kinds = map[agents.Kind]kindSpec{
 		lock:     agents.KindPip,
 		prewarm:  func(n *PrewarmNeeds) { n.Pip = true },
 		resolve: func(r *resolver, s agents.UpdateStrategy) Resolved {
-			if !r.env.HasPython() || !r.env.PipHas(s.Package) {
+			if !r.env.HasPython() {
+				return Resolved{}
+			}
+			if has, err := r.env.PipHas(s.Package); err != nil {
+				return unknown(err)
+			} else if !has {
 				return Resolved{}
 			}
 			return Resolved{Cmd: []string{"python3", "-m", "pip", "install", "-U", "--upgrade-strategy", "only-if-needed", s.Package}, Detail: fmt.Sprintf("pip package %s installed", s.Package), Pkg: s.Package}
@@ -76,7 +86,12 @@ var kinds = map[agents.Kind]kindSpec{
 		lock:     agents.KindUv,
 		prewarm:  func(n *PrewarmNeeds) { n.Uv = true },
 		resolve: func(r *resolver, s agents.UpdateStrategy) Resolved {
-			if !r.env.HasUv() || !r.env.UvHas(s.Package) {
+			if !r.env.HasUv() {
+				return Resolved{}
+			}
+			if has, err := r.env.UvHas(s.Package); err != nil {
+				return unknown(err)
+			} else if !has {
 				return Resolved{}
 			}
 			return Resolved{Cmd: []string{"uv", "tool", "install", "--force", "--python", "python3.12", "--with", "pip", s.Package + "@" + versionSpec(s.Version)}, Detail: fmt.Sprintf("uv tool %s installed", s.Package), Pkg: s.Package}

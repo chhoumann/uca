@@ -108,7 +108,7 @@ func TestPipHasNormalizesNames(t *testing.T) {
 	env := fakeEnv(t, map[string]string{
 		"python3": "#!/bin/sh\nif [ \"$3\" = \"list\" ]; then echo \"Aider_Chat==1.0.0\"; exit 0; fi\nexit 1\n",
 	})
-	if !env.PipHas("aider-chat") {
+	if ok, _ := env.PipHas("aider-chat"); !ok {
 		t.Fatal("PipHas(aider-chat) = false, want true (name normalization)")
 	}
 }
@@ -125,9 +125,9 @@ func TestNodeManagerForBinary(t *testing.T) {
 	t.Setenv("PATH", dir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return dir }}
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() (string, error) { return dir, nil }}
 
-	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
+	if got, _ := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)
 	}
 }
@@ -149,9 +149,9 @@ func TestNodeManagerForBinarySymlink(t *testing.T) {
 	t.Setenv("PATH", binDir)
 
 	env := New(context.Background())
-	env.node[agents.KindNpm] = &nodeManager{binDir: func() string { return targetDir }}
+	env.node[agents.KindNpm] = &nodeManager{binDir: func() (string, error) { return targetDir, nil }}
 
-	if got := env.NodeManagerForBinary(binName); got != agents.KindNpm {
+	if got, _ := env.NodeManagerForBinary(binName); got != agents.KindNpm {
 		t.Fatalf("NodeManagerForBinary() = %q, want %q", got, agents.KindNpm)
 	}
 }
@@ -182,14 +182,14 @@ func TestDetectionAfterLongLine(t *testing.T) {
 		"python3": banner + "echo 'target==1.2.3'",
 		"code":    banner + "echo 'pub.target@1.2.3'",
 	})
-	for manager, found := range map[string]bool{
-		"yarn": env.nodeManagerHasPackage(agents.KindYarn, "target"),
-		"uv":   env.UvHas("target"),
-		"brew": env.BrewHas("target"),
-		"pip":  env.PipHas("target"),
-		"code": env.VscodeVersion("pub.target") == "1.2.3",
+	for manager, has := range map[string]func(string) (bool, error){
+		"yarn": func(pkg string) (bool, error) { return env.NodeManagerHasPackage(agents.KindYarn, pkg) },
+		"uv":   env.UvHas,
+		"brew": env.BrewHas,
+		"pip":  env.PipHas,
+		"code": func(pkg string) (bool, error) { return env.VscodeHas("pub." + pkg) },
 	} {
-		if !found {
+		if found, err := has("target"); !found || err != nil {
 			t.Errorf("%s stopped detecting packages after a long line", manager)
 		}
 	}
@@ -203,7 +203,7 @@ func TestVscodeCaseInsensitiveAndRefresh(t *testing.T) {
 	env := fakeEnv(t, map[string]string{
 		"code": "#!/bin/sh\nread v < '" + verFile + "'\necho \"rooveterinaryinc.roo-cline@$v\"\n",
 	})
-	if !env.VscodeHas("RooVeterinaryInc.roo-cline") {
+	if ok, _ := env.VscodeHas("RooVeterinaryInc.roo-cline"); !ok {
 		t.Fatal("VscodeHas did not match mixed-case extension ID against lowercase output")
 	}
 	if got := env.VscodeVersion("RooVeterinaryInc.roo-cline"); got != "1.0.0" {
@@ -222,10 +222,10 @@ func TestUvHasNormalizesNamesAndIgnoresBinLines(t *testing.T) {
 	env := fakeEnv(t, map[string]string{
 		"uv": "#!/bin/sh\necho 'Aider_Chat v0.82.0'\necho '- aider'\n",
 	})
-	if !env.UvHas("aider-chat") {
+	if ok, _ := env.UvHas("aider-chat"); !ok {
 		t.Fatal("UvHas(aider-chat) = false, want true (PEP 503 normalization)")
 	}
-	if env.UvHas("-") {
+	if ok, _ := env.UvHas("-"); ok {
 		t.Fatal("UvHas(-) = true, bullet lines should be ignored")
 	}
 }

@@ -49,6 +49,7 @@ const (
 	ReasonQuota         = "quota"
 	ReasonNpmNotEmpty   = "npm ENOTEMPTY"
 	ReasonCanceled      = "canceled"
+	ReasonTimeout       = "timeout"
 )
 
 // Update lifecycle phases emitted to the live UI.

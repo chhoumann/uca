@@ -130,7 +130,8 @@ Run
       --serial          update agents one at a time
       --safe            one at a time, or N at a time with --concurrency N
       --concurrency N   run at most N updates at once (default 0, no limit)
-      --timeout TIME    limit each update and lookup (default 0, no limit)
+      --timeout TIME    limit each update and lookup, or the whole run with
+                        --check and --dry-run (default 0, no limit)
 
 Output
       --explain         also show how each agent was found
@@ -141,7 +142,10 @@ Output
   -h, --help            print this help
 ```
 
-`--timeout` applies to every update command on its own, and to every version, detection, and registry lookup around it. If a version or registry lookup runs out of time, the update still runs. If `uca` cannot find out in time how an agent was installed, it skips that agent. With `--check` and `--dry-run`, the limit covers the whole run.
+During updates, `--timeout` limits each update command on its own, and each version, installer, and registry lookup around it. With `--check` and `--dry-run` it limits the whole run.
+
+- If a version or registry lookup runs out of time, the update still runs.
+- If `uca` runs out of time finding out how an agent was installed, it does not guess: the agent is skipped with the reason `timeout`, and the exit code is `1`.
 
 </details>
 
@@ -168,7 +172,7 @@ Options on the command line win over these.
 | Code | Meaning |
 | --- | --- |
 | `0` | success; with `--check`, nothing is outdated |
-| `1` | an update failed, or JSON could not be written |
+| `1` | an update failed or ran out of time, or JSON could not be written |
 | `2` | bad option, argument, or config, or an unknown name left no agent selected |
 | `10` | `--check` found outdated agents |
 | `130` | interrupted |

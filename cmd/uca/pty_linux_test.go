@@ -316,3 +316,17 @@ func TestTerminalDryRunPrintsCommands(t *testing.T) {
 		t.Fatalf("dry run did not print its commands:\n%s", s)
 	}
 }
+
+func TestTerminalExplainsTimeout(t *testing.T) {
+	dir := fakeMachine(t)
+	writeExec(t, dir, "copilot", "#!/bin/sh\necho 0.9.0\n")
+	writeExec(t, dir, "brew", "#!/bin/sh\n"+slowly("echo copilot-cli 0.9.0")+"\n")
+	for args, summary := range map[string]string{"": "1 updated, 1 timed out", "--check": "2 unknown"} {
+		s := runOnTerminal(t, "--timeout 1s --only claude,copilot "+args, 100, 20)
+		for _, want := range []string{"? copilot  unknown", timeoutNote, summary, "timeout: " + timeoutHelp} {
+			if !strings.Contains(s.String(), want) {
+				t.Errorf("uca %s does not say %q:\n%s", args, want, s)
+			}
+		}
+	}
+}

@@ -208,6 +208,7 @@ func printSummary(results []result, unknown []string) {
 	skippedCode := []string{}
 	skippedManual := []string{}
 	skippedCanceled := []string{}
+	skippedTimeout := []string{}
 	failed := []string{}
 	unreadable := []string{}
 
@@ -229,6 +230,8 @@ func printSummary(results []result, unknown []string) {
 				skippedCode = append(skippedCode, res.Agent.Name)
 			case agents.ReasonCanceled:
 				skippedCanceled = append(skippedCanceled, res.Agent.Name)
+			case agents.ReasonTimeout:
+				skippedTimeout = append(skippedTimeout, res.Agent.Name)
 			case agents.ReasonManualInstall:
 				skippedManual = append(skippedManual, res.Agent.Name)
 			default:
@@ -247,6 +250,7 @@ func printSummary(results []result, unknown []string) {
 	printSummaryLine("skipped (missing vscode)", skippedCode)
 	printSummaryLine("skipped (manual install)", skippedManual)
 	printSummaryLine("skipped (canceled)", skippedCanceled)
+	printSummaryLine("skipped (timeout)", skippedTimeout)
 	if len(unknown) > 0 {
 		printSummaryLine("skipped (unknown)", unknown)
 	}
@@ -269,9 +273,11 @@ func safeVersion(v string) string {
 	return v
 }
 
+// hasFailures counts an agent skipped for lack of time as well: like an update
+// that ran out of time, it was asked for and did not happen.
 func hasFailures(results []result) bool {
 	for _, res := range results {
-		if res.Status == agents.StatusFailed {
+		if res.Status == agents.StatusFailed || res.Reason == agents.ReasonTimeout {
 			return true
 		}
 	}
