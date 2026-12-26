@@ -25,7 +25,7 @@ func setFailureResult(res *result, exitCode int, updateCmd []string, output stri
 		if !causeRe.MatchString(res.Cause) {
 			res.Cause = ""
 		}
-		res.Reason = "timeout"
+		res.Reason = agents.ReasonTimeout
 		if timeout > 0 {
 			res.Hint = fmt.Sprintf("command timed out after %s; rerun with --timeout 0 or increase it", timeout.Round(time.Second))
 		} else {

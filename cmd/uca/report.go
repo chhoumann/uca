@@ -65,17 +65,22 @@ func (r report) update(results []result, elapsed time.Duration) {
 		{ui.StatusUnreadable, "unknown", ""},
 		{agents.StatusUnchanged, "unchanged", ""},
 		{agents.StatusFailed, "failed", ui.Red},
+		{ui.StatusUnknown, "timed out", ""},
 		{ui.StatusCanceled, "canceled", ""},
 		{ui.StatusManual, "manual", ""},
 	}, suffix)
 	if counts[ui.StatusUnreadable] > 0 && !r.interrupted {
 		r.labeled("", "unknown:", "the update ran, but the agent no longer reports a version")
 	}
+	if counts[ui.StatusUnknown] > 0 {
+		r.labeled("", "timeout:", timeoutHelp)
+	}
 	r.footer(missing)
 }
 
 func (r report) check(results []checkResult) {
 	counts := map[agents.Status]int{}
+	undetected := 0
 	missing := []string{}
 	details := make([]detail, 0, len(results))
 	rows := make([]ui.Row, 0, len(results))
@@ -85,6 +90,9 @@ func (r report) check(results []checkResult) {
 		switch {
 		case res.Reason == agents.ReasonCanceled:
 			row.Status = ui.StatusCanceled
+		case res.undetected():
+			row.Note = timeoutNote
+			undetected++
 		case res.Reason == agents.ReasonManualInstall:
 			row.Status = ui.StatusManual
 			row.Note = manualNote
@@ -118,7 +126,10 @@ func (r report) check(results []checkResult) {
 		{ui.StatusCanceled, "canceled", ""},
 		{ui.StatusManual, "manual", ""},
 	}, "")
-	if counts[ui.StatusUnknown] > 0 && !r.interrupted {
+	if undetected > 0 {
+		r.labeled("", "timeout:", timeoutHelp)
+	}
+	if counts[ui.StatusUnknown] > undetected && !r.interrupted {
 		r.labeled("", "unknown:", "latest version not available; uca still runs the updater")
 	}
 	r.footer(missing)

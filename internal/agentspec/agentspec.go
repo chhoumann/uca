@@ -57,22 +57,23 @@ func NodeBatchUpdateCommand(kind agents.Kind, pkgs []string) []string {
 
 // Env is the minimal environment-capability surface Resolve needs. *detect.Env
 // satisfies it structurally, so cmd passes the concrete type without an adapter.
+// Errors mean that a lookup ran out of time, so the answer is unknown.
 type Env interface {
 	HasBinary(name string) bool
 	HasNodeManager(kind agents.Kind) bool
-	NodeManagerForBinary(name string) agents.Kind
+	NodeManagerForBinary(name string) (agents.Kind, error)
 	NodePackageForBinary(name string) string
-	NodeBinHasBinary(kind agents.Kind, name string) bool
-	NodeManagerForPackage(pkg string) agents.Kind
+	NodeBinHasBinary(kind agents.Kind, name string) (bool, error)
+	NodeManagerForPackage(pkg string) (agents.Kind, error)
 	HasBrew() bool
-	BrewHas(formula string) bool
+	BrewHas(formula string) (bool, error)
 	HasPython() bool
-	PipHas(pkg string) bool
+	PipHas(pkg string) (bool, error)
 	HasUv() bool
-	UvHas(pkg string) bool
+	UvHas(pkg string) (bool, error)
 	CodeCmd() string
-	VscodeHas(extID string) bool
-	HelpMatches(binary, contains string) bool
+	VscodeHas(extID string) (bool, error)
+	HelpMatches(binary, contains string) (bool, error)
 	Err() error
 }
 
@@ -114,7 +115,14 @@ type resolver struct {
 	nativeIdentityMiss string
 	managersResolved   bool
 	nodeManager        agents.Kind
+	nodeManagerErr     error
 	packageOwner       string
+}
+
+// unknown stops resolution. The strategy may be the one that owns the agent, so
+// falling through to the next could install a second copy.
+func unknown(err error) Resolved {
+	return Resolved{Reason: agents.ReasonTimeout, Detail: strings.ReplaceAll(err.Error(), "\n", ", ") + ", so uca cannot tell how to update it"}
 }
 
 // Resolve tries strategies in order. Only unpinned, generated node commands
@@ -133,6 +141,9 @@ func Resolve(agent agents.Agent, env Env) Resolved {
 		if res.Cmd == nil && res.Pkg == "" {
 			if errors.Is(env.Err(), context.Canceled) {
 				return Resolved{Reason: agents.ReasonCanceled, Detail: "detection canceled"}
+			}
+			if res.Reason != "" {
+				return res
 			}
 			continue
 		}
@@ -163,7 +174,11 @@ func (r *resolver) native(s agents.UpdateStrategy) Resolved {
 	if binary != "" && !r.env.HasBinary(binary) {
 		return Resolved{}
 	}
-	if !r.env.HelpMatches(binary, s.HelpContains) {
+	matches, err := r.env.HelpMatches(binary, s.HelpContains)
+	if err != nil {
+		return unknown(err)
+	}
+	if !matches {
 		r.nativeIdentityMiss = fmt.Sprintf("binary %s found but help text did not identify %s", binary, s.HelpContains)
 		return Resolved{}
 	}
@@ -176,7 +191,9 @@ func (r *resolver) vscode(s agents.UpdateStrategy) Resolved {
 		r.codeMissing = true
 		return Resolved{}
 	}
-	if !r.env.VscodeHas(s.ExtensionID) {
+	if has, err := r.env.VscodeHas(s.ExtensionID); err != nil {
+		return unknown(err)
+	} else if !has {
 		return Resolved{}
 	}
 	return Resolved{Cmd: []string{code, "--install-extension", s.ExtensionID, "--force"}, Detail: fmt.Sprintf("VS Code extension %s installed (via %s)", s.ExtensionID, code), Pkg: s.ExtensionID}
@@ -190,23 +207,30 @@ func (r *resolver) node(s agents.UpdateStrategy) Resolved {
 	// Avoid probing managers at all when an earlier native strategy wins.
 	if !r.managersResolved {
 		r.managersResolved = true
-		r.nodeManager = r.env.NodeManagerForBinary(binary)
+		r.nodeManager, r.nodeManagerErr = r.env.NodeManagerForBinary(binary)
 		r.packageOwner = r.env.NodePackageForBinary(binary)
 	}
 	if r.packageOwner != "" && r.packageOwner != s.Package {
 		return Resolved{}
+	}
+	if r.nodeManagerErr != nil {
+		return unknown(r.nodeManagerErr)
 	}
 	detail := fmt.Sprintf("%s global bin has %s; updating package %s via %s", s.Kind, binary, s.Package, s.Kind)
 	if r.nodeManager != "" {
 		if r.nodeManager != s.Kind {
 			return Resolved{}
 		}
-	} else if manager := r.env.NodeManagerForPackage(s.Package); manager != "" {
+	} else if manager, err := r.env.NodeManagerForPackage(s.Package); err != nil {
+		return unknown(err)
+	} else if manager != "" {
 		if manager != s.Kind {
 			return Resolved{}
 		}
 		detail = fmt.Sprintf("%s global package %s installed; matched by package list; updating via %s", s.Kind, s.Package, s.Kind)
-	} else if !r.env.NodeBinHasBinary(s.Kind, binary) {
+	} else if has, err := r.env.NodeBinHasBinary(s.Kind, binary); err != nil {
+		return unknown(err)
+	} else if !has {
 		return Resolved{}
 	}
 	return Resolved{Pkg: s.Package, Version: s.Version, Detail: detail}

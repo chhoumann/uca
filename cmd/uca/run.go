@@ -99,7 +99,7 @@ func (task updateTask) command() []string {
 
 func (w *agentWork) emit(events chan<- updateEvent, phase string) {
 	if events != nil {
-		events <- updateEvent{Index: w.index, Phase: phase, Result: w.res, Time: time.Now(), Show: w.Cmd != nil || w.Reason == agents.ReasonManualInstall}
+		events <- updateEvent{Index: w.index, Phase: phase, Result: w.res, Time: time.Now(), Show: w.Cmd != nil || w.Reason == agents.ReasonManualInstall || w.Reason == agents.ReasonTimeout}
 	}
 }
 
@@ -134,7 +134,7 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 		wg.Go(func() {
 			w := &works[i]
 			w.index = i
-			if ctx.Err() == nil {
+			if !errors.Is(ctx.Err(), context.Canceled) {
 				w.Resolved, w.before = resolveWithVersion(ctx, a, env)
 			}
 			w.res = result{Agent: a, Method: w.Method, Explain: w.Detail, UpdateCmd: cmdString(w.Cmd)}
@@ -144,8 +144,6 @@ func plan(ctx context.Context, selected []agents.Agent, env *detect.Env, works [
 				switch {
 				case errors.Is(ctx.Err(), context.Canceled) || w.Reason == agents.ReasonCanceled:
 					// The user interrupted detection, so its verdict means nothing.
-					// A dry run also gets here past an explicit --timeout: that
-					// verdict stands.
 					w.res.Reason = agents.ReasonCanceled
 				case w.res.Reason == "":
 					w.res.Reason = agents.ReasonMissing
@@ -235,13 +233,17 @@ func prepare(ctx context.Context, task updateTask, env *detect.Env, opts options
 	for _, w := range task {
 		wg.Go(func() {
 			var latest string
+			looked := opts.DryRun
 			if (opts.DryRun && (agentspec.IsNodeKind(w.Method) || w.Method == agents.KindVSCode)) ||
 				(events != nil && agentspec.IsNodeKind(w.Method)) {
-				latest = w.Latest(ctx, env)
+				limited, cancel := env.Limit(ctx)
+				latest = w.Latest(limited, env)
+				looked = looked || limited.Err() != nil
+				cancel()
 			}
 			w.res.Before = <-w.before
 			w.res.After = version.FormatWithToken(w.res.Before, latest)
-			if !opts.Force && ctx.Err() == nil && w.upToDate(ctx, env, latest, opts.DryRun) {
+			if !opts.Force && ctx.Err() == nil && w.upToDate(ctx, env, latest, looked) {
 				w.res.After = w.res.Before
 				w.res.Status = agents.StatusUnchanged
 				w.res.Explain = appendHint(w.res.Explain, "already at latest; use --force to run the update anyway")
@@ -262,7 +264,7 @@ func prepare(ctx context.Context, task updateTask, env *detect.Env, opts options
 	return pending, cmd
 }
 
-func (w *agentWork) upToDate(ctx context.Context, env *detect.Env, latest string, preview bool) bool {
+func (w *agentWork) upToDate(ctx context.Context, env *detect.Env, latest string, looked bool) bool {
 	installed := w.Installed(env)
 	if installed == "" {
 		return false
@@ -272,12 +274,14 @@ func (w *agentWork) upToDate(ctx context.Context, env *detect.Env, latest string
 		// Exact pins may request a downgrade.
 		return version.Compare(installed, spec) == 0
 	}
-	if latest == "" && !preview {
+	if latest == "" && !looked {
 		if w.Method == agents.KindBun {
 			// A no-op bun install is faster than another network round trip.
 			latest = env.PeekLatest(w.Pkg, spec)
 		} else {
-			latest = w.Latest(ctx, env)
+			limited, cancel := env.Limit(ctx)
+			defer cancel()
+			latest = w.Latest(limited, env)
 		}
 	}
 	return compareVersions(installed, latest) == checkUpToDate
@@ -397,6 +401,8 @@ func toUIEvent(ev updateEvent) ui.Event {
 		out.After = "latest"
 	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusManual:
 		out.Note = manualNote
+	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnknown:
+		out.Note = timeoutNote
 	case ev.Phase == agents.PhaseFinish && out.Status == ui.StatusUnreadable:
 		out.After = "unknown"
 	case out.Status == agents.StatusUpdated && out.Before == "" && out.After == "":
@@ -408,6 +414,9 @@ func toUIEvent(ev updateEvent) ui.Event {
 const (
 	manualNote = "no supported updater found"
 	noVersion  = "version unknown"
+	// timeoutNote belongs to an agent whose installer could not be looked up in time.
+	timeoutNote = "ran out of time finding its installer"
+	timeoutHelp = "uca could not tell how to update them; use a longer --timeout"
 )
 
 // outcome is the status shown to people. It splits cases that JSON lumps
@@ -417,6 +426,8 @@ func outcome(res result) agents.Status {
 	switch {
 	case res.Status == agents.StatusSkipped && res.Reason == agents.ReasonManualInstall:
 		return ui.StatusManual
+	case res.Status == agents.StatusSkipped && res.Reason == agents.ReasonTimeout:
+		return ui.StatusUnknown
 	case res.Reason == agents.ReasonCanceled:
 		return ui.StatusCanceled
 	case res.Status == agents.StatusUpdated && res.Before != "" && res.After == "":
@@ -453,7 +464,7 @@ func resolveWithVersion(ctx context.Context, a agents.Agent, env *detect.Env) (a
 		probe, cancel = context.WithCancel(ctx)
 		go func() {
 			defer cancel()
-			before <- runVersionCmd(probe, a.VersionCmd, !a.DisableVersionCache, false)
+			before <- runVersionCmd(probe, a.VersionCmd, env.Timeout, !a.DisableVersionCache, false)
 		}()
 	}
 	resolved := agentspec.Resolve(a, env)
@@ -477,10 +488,10 @@ func getVersion(ctx context.Context, agent agents.Agent, env *detect.Env, resolv
 	if len(cmd) == 0 && (agent.Binary == "" || env.HasBinary(agent.Binary)) {
 		cmd = agent.VersionCmd
 	}
-	return runVersionCmd(ctx, cmd, !agent.DisableVersionCache, refresh)
+	return runVersionCmd(ctx, cmd, env.Timeout, !agent.DisableVersionCache, refresh)
 }
 
-func runVersionCmd(ctx context.Context, args []string, useCache, refresh bool) string {
+func runVersionCmd(ctx context.Context, args []string, timeout time.Duration, useCache, refresh bool) string {
 	if len(args) == 0 {
 		return ""
 	}
@@ -489,7 +500,7 @@ func runVersionCmd(ctx context.Context, args []string, useCache, refresh bool) s
 			return v
 		}
 	}
-	out, code, _, _ := runner.Run(ctx, args, 0)
+	out, code, _, _ := runner.Run(ctx, args, timeout)
 	if ctx.Err() != nil {
 		return ""
 	}

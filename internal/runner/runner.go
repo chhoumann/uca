@@ -67,7 +67,7 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		duration := time.Since(start)
-		code := classify(cmdCtx, ctx, err)
+		code, err := classify(cmdCtx, ctx, err)
 		trace(args, start, duration, code)
 		return "", code, duration, err
 	}
@@ -96,7 +96,7 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 	duration := time.Since(start)
 	code := 0
 	if err != nil {
-		code = classify(cmdCtx, ctx, err)
+		code, err = classify(cmdCtx, ctx, err)
 	}
 	trace(args, start, duration, code)
 	if code == 0 {
@@ -107,16 +107,17 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 
 // classify maps a finished command's error to an exit code, preferring the
 // context state (a SIGKILL'd child surfaces as an ExitError, not a context
-// error).
-func classify(cmdCtx, ctx context.Context, err error) int {
+// error). Only a command that ran out of time gets context.DeadlineExceeded: any
+// command can exit with 124 by itself.
+func classify(cmdCtx, ctx context.Context, err error) (int, error) {
 	if cmdCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
-		return ExitCodeTimeout
+		return ExitCodeTimeout, context.DeadlineExceeded
 	}
 	if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
-		return ExitCodeCanceled
+		return ExitCodeCanceled, err
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		return exitErr.ExitCode()
+		return exitErr.ExitCode(), err
 	}
-	return 1
+	return 1, err
 }

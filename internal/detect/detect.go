@@ -7,6 +7,8 @@ package detect
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
@@ -23,8 +26,8 @@ import (
 
 // nodeManager is one global node package manager's per-Env state.
 type nodeManager struct {
-	binDir func() string
-	pkgs   func() map[string]bool
+	binDir func() (string, error)
+	pkgs   func() (map[string]bool, error)
 }
 
 // nodeManagerDefs drives every per-kind dispatch for the global node package
@@ -33,8 +36,8 @@ type nodeManager struct {
 // here instead of a switch per operation. The probed binary is the kind itself.
 var nodeManagerDefs = []struct {
 	kind        agents.Kind
-	binDir      func(*Env) string
-	packages    func(*Env) map[string]bool
+	binDir      func(*Env) (string, error)
+	packages    func(*Env) (map[string]bool, error)
 	modulesDir  func(*Env) string
 	latestArgs  func(pkg, spec string) []string
 	parseLatest func(out string) string
@@ -44,7 +47,7 @@ var nodeManagerDefs = []struct {
 		binDir:   (*Env).loadNpmBin,
 		packages: (*Env).loadNpmPkgs,
 		modulesDir: func(e *Env) string {
-			if prefix := e.npmPrefix(); prefix != "" {
+			if prefix, _ := e.npmPrefix(); prefix != "" {
 				return globalNodeModulesDir(prefix)
 			}
 			return ""
@@ -73,10 +76,13 @@ var nodeManagerDefs = []struct {
 		parseLatest: version.ParseLatest,
 	},
 	{
-		kind:       agents.KindBun,
-		binDir:     (*Env).loadBunBin,
-		packages:   (*Env).loadBunPkgs,
-		modulesDir: func(e *Env) string { return bunGlobalNodeModulesDir(e.nodeBinDir(agents.KindBun)) },
+		kind:     agents.KindBun,
+		binDir:   (*Env).loadBunBin,
+		packages: (*Env).loadBunPkgs,
+		modulesDir: func(e *Env) string {
+			dir, _ := e.nodeBinDir(agents.KindBun)
+			return bunGlobalNodeModulesDir(dir)
+		},
 		// `bun info` needs `-g` to work outside of a JS project.
 		latestArgs: func(pkg, spec string) []string {
 			return []string{"bun", "info", "-g", pkg + "@" + versionSpec(spec), "version", "--json"}
@@ -95,13 +101,13 @@ var nodeManagerDefs = []struct {
 
 // cmdBinDir builds a bin-dir loader that runs one command and returns the last
 // non-empty trimmed line (so leading notice banners don't break path matching).
-func cmdBinDir(args ...string) func(*Env) string {
-	return func(e *Env) string {
-		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, 0)
+func cmdBinDir(args ...string) func(*Env) (string, error) {
+	return func(e *Env) (string, error) {
+		out, exitCode, err := e.probe(args...)
 		if exitCode != 0 {
-			return ""
+			return "", err
 		}
-		return lastNonEmptyLine(out)
+		return lastNonEmptyLine(out), nil
 	}
 }
 
@@ -117,19 +123,23 @@ func lastNonEmptyLine(out string) string {
 
 // cmdPackageList builds a package-list loader that runs one command and parses
 // "<name>@<version>" tokens from its output.
-func cmdPackageList(args ...string) func(*Env) map[string]bool {
-	return func(e *Env) map[string]bool {
-		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, 0)
+func cmdPackageList(args ...string) func(*Env) (map[string]bool, error) {
+	return func(e *Env) (map[string]bool, error) {
+		out, exitCode, err := e.probe(args...)
 		if exitCode != 0 {
-			return nil
+			return nil, err
 		}
-		return parsePackageListOutput(out)
+		return parsePackageListOutput(out), nil
 	}
 }
 
 // Env holds detected environment state. Construct it with New; its methods are
 // safe for concurrent use.
 type Env struct {
+	// Timeout limits each probe on its own (0 means no limit), so a stuck one
+	// does not use up the time of the next. Set it before the first lookup.
+	Timeout time.Duration
+
 	ctx context.Context
 
 	hasBrew   bool
@@ -139,14 +149,15 @@ type Env struct {
 
 	node map[agents.Kind]*nodeManager // keyed by kind, see nodeManagerDefs
 
-	npmPrefix    func() string
-	uvTools      func() map[string]bool
-	brewFormulae func() map[string]bool
-	pipPkgs      func() map[string]bool
+	npmPrefix    func() (string, error)
+	uvTools      func() (map[string]bool, error)
+	brewFormulae func() (map[string]bool, error)
+	pipPkgs      func() (map[string]bool, error)
 
 	codeExtsMu     sync.Mutex
 	codeExtsLoaded bool
 	codeExts       map[string]string
+	codeExtsErr    error
 
 	npmRegistry npmRegistryConfig
 
@@ -171,17 +182,17 @@ func New(ctx context.Context) *Env {
 		latestCache:  map[string]string{},
 		latestFlight: map[string]*latestFlight{},
 	}
-	e.npmPrefix = sync.OnceValue(e.loadNpmPrefix)
-	e.uvTools = sync.OnceValue(e.loadUvTools)
-	e.brewFormulae = sync.OnceValue(e.loadBrewFormulae)
-	e.pipPkgs = sync.OnceValue(e.loadPipPkgs)
+	e.npmPrefix = sync.OnceValues(e.loadNpmPrefix)
+	e.uvTools = sync.OnceValues(e.loadUvTools)
+	e.brewFormulae = sync.OnceValues(e.loadBrewFormulae)
+	e.pipPkgs = sync.OnceValues(e.loadPipPkgs)
 	for _, def := range nodeManagerDefs {
 		if !hasBinary(string(def.kind)) {
 			continue
 		}
 		e.node[def.kind] = &nodeManager{
-			binDir: sync.OnceValue(func() string { return def.binDir(e) }),
-			pkgs:   sync.OnceValue(func() map[string]bool { return def.packages(e) }),
+			binDir: sync.OnceValues(func() (string, error) { return def.binDir(e) }),
+			pkgs:   sync.OnceValues(func() (map[string]bool, error) { return def.packages(e) }),
 		}
 	}
 	return e
@@ -238,6 +249,29 @@ func (e *Env) Err() error {
 	return e.baseCtx().Err()
 }
 
+// probe runs one detection command and returns its stdout. The error is set only
+// when it ran out of time: then what it would have said is unknown, which must
+// not be mistaken for "not installed".
+func (e *Env) probe(args ...string) (string, int, error) {
+	out, exitCode, _, err := runner.RunStdout(e.baseCtx(), args, e.Timeout)
+	return out, exitCode, timeoutError(err, args)
+}
+
+func timeoutError(err error, args []string) error {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return fmt.Errorf("`%s` ran out of time", strings.Join(args, " "))
+}
+
+// Limit bounds a lookup that takes its own context, as Timeout does for probes.
+func (e *Env) Limit(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.Timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, e.Timeout)
+}
+
 // HasBinary reports whether name resolves on PATH (cached).
 func (e *Env) HasBinary(name string) bool {
 	return e.binaryPath(name) != ""
@@ -281,28 +315,30 @@ func (e *Env) HasAnyNodeManager() bool {
 	return len(e.node) > 0
 }
 
-func (e *Env) nodeBinDir(kind agents.Kind) string {
+func (e *Env) nodeBinDir(kind agents.Kind) (string, error) {
 	if m := e.node[kind]; m != nil {
 		return m.binDir()
 	}
-	return ""
+	return "", nil
 }
 
-func (e *Env) nodeManagerHasPackage(kind agents.Kind, pkg string) bool {
+func (e *Env) nodeManagerHasPackage(kind agents.Kind, pkg string) (bool, error) {
 	if m := e.node[kind]; m != nil {
-		return m.pkgs()[pkg]
+		pkgs, err := m.pkgs()
+		return pkgs[pkg], err
 	}
-	return false
+	return false, nil
 }
 
 // NodeManagerForBinary returns the node manager whose global bin dir contains
 // name. When several managers' bin dirs match (nested or symlinked layouts),
 // the longest bin dir path wins as the most specific; an exact tie or no match
-// returns "".
-func (e *Env) NodeManagerForBinary(name string) agents.Kind {
+// returns "". The error reports bin dirs that are unknown; the answer then only
+// covers the others.
+func (e *Env) NodeManagerForBinary(name string) (agents.Kind, error) {
 	binPath := e.binaryPath(name)
 	if binPath == "" {
-		return ""
+		return "", nil
 	}
 	// Canonicalize the binary's location once: its dir as PATH names it, plus
 	// the dir of the fully resolved binary (a manager shim is usually a symlink
@@ -318,50 +354,31 @@ func (e *Env) NodeManagerForBinary(name string) agents.Kind {
 	// Probe installed node managers' global bin dirs concurrently so even
 	// non-prewarmed callers pay max(managers) instead of their serial sum.
 	dirs := make([]string, len(nodeManagerDefs))
+	errs := make([]error, len(nodeManagerDefs))
 	var wg sync.WaitGroup
 	for i, def := range nodeManagerDefs {
 		if !e.HasNodeManager(def.kind) {
 			continue
 		}
 		wg.Go(func() {
-			dirs[i] = e.nodeBinDir(def.kind)
+			dirs[i], errs[i] = e.nodeBinDir(def.kind)
 		})
 	}
 	wg.Wait()
-	matches := []agents.Kind{}
+	var best agents.Kind
+	bestLen := -1
 	for i, def := range nodeManagerDefs {
 		dir := dirs[i]
-		if dir == "" {
+		if dir == "" || !binDirMatches(dir, binDir, resolvedBinDir) {
 			continue
 		}
-		if binDirMatches(dir, binDir, resolvedBinDir) {
-			matches = append(matches, def.kind)
+		if len(dir) > bestLen {
+			best, bestLen = def.kind, len(dir)
+		} else if len(dir) == bestLen {
+			best = ""
 		}
 	}
-	if len(matches) == 1 {
-		return matches[0]
-	}
-	if len(matches) > 1 {
-		var bestKind agents.Kind
-		bestLen := -1
-		tie := false
-		for _, kind := range matches {
-			dir := e.nodeBinDir(kind)
-			if len(dir) > bestLen {
-				bestLen = len(dir)
-				bestKind = kind
-				tie = false
-				continue
-			}
-			if len(dir) == bestLen {
-				tie = true
-			}
-		}
-		if !tie {
-			return bestKind
-		}
-	}
-	return ""
+	return best, errors.Join(errs...)
 }
 
 // binDirMatches reports whether a manager bin dir names the same directory as
@@ -379,24 +396,27 @@ func binDirMatches(dir, binDir, resolvedBinDir string) bool {
 }
 
 // NodeBinHasBinary reports whether the manager's global bin dir contains name.
-func (e *Env) NodeBinHasBinary(kind agents.Kind, name string) bool {
-	return binDirHasBinary(e.nodeBinDir(kind), name)
+func (e *Env) NodeBinHasBinary(kind agents.Kind, name string) (bool, error) {
+	dir, err := e.nodeBinDir(kind)
+	return binDirHasBinary(dir, name), err
 }
 
 // NodeManagerForPackage returns the unique node manager whose global package list
-// contains pkg, or "" when absent or ambiguous.
-func (e *Env) NodeManagerForPackage(pkg string) agents.Kind {
+// contains pkg, or "" when absent or ambiguous. The error reports lists that are
+// unknown; the answer then only covers the others.
+func (e *Env) NodeManagerForPackage(pkg string) (agents.Kind, error) {
 	if pkg == "" {
-		return ""
+		return "", nil
 	}
 	found := make([]bool, len(nodeManagerDefs))
+	errs := make([]error, len(nodeManagerDefs))
 	var wg sync.WaitGroup
 	for i, def := range nodeManagerDefs {
 		if !e.HasNodeManager(def.kind) {
 			continue
 		}
 		wg.Go(func() {
-			found[i] = e.nodeManagerHasPackage(def.kind, pkg)
+			found[i], errs[i] = e.nodeManagerHasPackage(def.kind, pkg)
 		})
 	}
 	wg.Wait()
@@ -407,71 +427,77 @@ func (e *Env) NodeManagerForPackage(pkg string) agents.Kind {
 		}
 	}
 	if len(matches) == 1 {
-		return matches[0]
+		return matches[0], errors.Join(errs...)
 	}
-	return ""
+	return "", errors.Join(errs...)
 }
 
 // loadNpmPrefix resolves npm's global prefix: from the environment / ~/.npmrc /
 // the node binary's location when confidently derivable (see npmfs.go), else
 // from `npm prefix -g`.
-func (e *Env) loadNpmPrefix() string {
+func (e *Env) loadNpmPrefix() (string, error) {
 	if prefix := npmPrefixFast(); prefix != "" {
-		return prefix
+		return prefix, nil
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "prefix", "-g"}, 0)
+	out, exitCode, err := e.probe("npm", "prefix", "-g")
 	if exitCode != 0 {
-		return ""
+		return "", err
 	}
-	return strings.TrimSpace(out)
+	return strings.TrimSpace(out), nil
 }
 
-func (e *Env) loadNpmBin() string {
-	prefix := e.npmPrefix()
+func (e *Env) loadNpmBin() (string, error) {
+	prefix, err := e.npmPrefix()
 	if prefix == "" {
-		return ""
+		return "", err
 	}
 	// On Unix-like systems, global binaries are installed under <prefix>/bin.
 	// On Windows, global binaries are typically installed directly under <prefix>.
 	if runtime.GOOS == "windows" {
 		bin := filepath.Join(prefix, "bin")
 		if info, err := os.Stat(bin); err == nil && info.IsDir() {
-			return bin
+			return bin, nil
 		}
-		return prefix
+		return prefix, nil
 	}
-	return filepath.Join(prefix, "bin")
+	return filepath.Join(prefix, "bin"), nil
 }
 
-func (e *Env) loadNpmPkgs() map[string]bool {
+func (e *Env) loadNpmPkgs() (map[string]bool, error) {
 	// Fast path: a directory listing of the global node_modules answers "is this
 	// package installed" without a ~200ms `npm list` startup.
-	if prefix := e.npmPrefix(); prefix != "" {
+	if prefix, _ := e.npmPrefix(); prefix != "" {
 		if pkgs := listGlobalNodePackages(globalNodeModulesDir(prefix)); pkgs != nil {
-			return pkgs
+			return pkgs, nil
 		}
 	}
 	// `npm list` exits nonzero for dependency problems (extraneous, invalid,
 	// missing peers) while still printing the full JSON tree, so the exit code
 	// is deliberately ignored; JSON parsing decides.
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "list", "-g", "--depth=0", "--json"}, 0)
+	out, _, err := e.probe("npm", "list", "-g", "--depth=0", "--json")
+	if err != nil {
+		return nil, err
+	}
 	var payload struct {
 		Dependencies map[string]any `json:"dependencies"`
 	}
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
-		return nil
+		return nil, nil
 	}
 	pkgs := make(map[string]bool, len(payload.Dependencies))
 	for name := range payload.Dependencies {
 		pkgs[name] = true
 	}
-	return pkgs
+	return pkgs, nil
 }
 
-func (e *Env) loadPnpmPkgs() map[string]bool {
+func (e *Env) loadPnpmPkgs() (map[string]bool, error) {
 	// Like npm, `pnpm list` can exit nonzero yet still print usable JSON, so
 	// the exit code is deliberately ignored; JSON parsing decides.
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"pnpm", "list", "-g", "--depth=0", "--json"}, 0)
+	out, _, err := e.probe("pnpm", "list", "-g", "--depth=0", "--json")
+	if err != nil {
+		return nil, err
+	}
 	type pnpmPayload struct {
 		Dependencies map[string]any `json:"dependencies"`
 	}
@@ -483,40 +509,32 @@ func (e *Env) loadPnpmPkgs() map[string]bool {
 				pkgs[name] = true
 			}
 		}
-		return pkgs
+		return pkgs, nil
 	}
 	var single pnpmPayload
 	if err := json.Unmarshal([]byte(out), &single); err != nil {
-		return nil
+		return nil, nil
 	}
 	for name := range single.Dependencies {
 		pkgs[name] = true
 	}
-	return pkgs
+	return pkgs, nil
 }
 
-func (e *Env) loadBunBin() string {
+func (e *Env) loadBunBin() (string, error) {
 	if binDir, _ := bunDirsFast(); binDir != "" {
-		return binDir
+		return binDir, nil
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "bin", "-g"}, 0)
-	if exitCode != 0 {
-		return ""
-	}
-	return lastNonEmptyLine(out)
+	return cmdBinDir("bun", "pm", "bin", "-g")(e)
 }
 
-func (e *Env) loadBunPkgs() map[string]bool {
+func (e *Env) loadBunPkgs() (map[string]bool, error) {
 	if _, globalDir := bunDirsFast(); globalDir != "" {
 		if pkgs := bunPackagesFast(globalDir); pkgs != nil {
-			return pkgs
+			return pkgs, nil
 		}
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "ls", "-g"}, 0)
-	if exitCode != 0 {
-		return nil
-	}
-	return parsePackageListOutput(out)
+	return cmdPackageList("bun", "pm", "ls", "-g")(e)
 }
 
 func fileExists(path string) bool {
@@ -578,17 +596,18 @@ func parsePackageFromToken(token string) string {
 }
 
 // UvHas reports whether a uv tool is installed (name-normalized).
-func (e *Env) UvHas(pkg string) bool {
-	return e.uvTools()[normalizePipName(pkg)]
+func (e *Env) UvHas(pkg string) (bool, error) {
+	tools, err := e.uvTools()
+	return tools[normalizePipName(pkg)], err
 }
 
-func (e *Env) loadUvTools() map[string]bool {
+func (e *Env) loadUvTools() (map[string]bool, error) {
 	if !e.hasUv {
-		return nil
+		return nil, nil
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, 0)
+	out, exitCode, err := e.probe("uv", "tool", "list")
 	if exitCode != 0 {
-		return nil
+		return nil, err
 	}
 	names := map[string]bool{}
 	for line := range strings.Lines(out) {
@@ -601,7 +620,7 @@ func (e *Env) loadUvTools() map[string]bool {
 			break
 		}
 	}
-	return names
+	return names, nil
 }
 
 // Both uv and brew list one installed package per line, name first.
@@ -617,27 +636,28 @@ func firstColumn(out string) map[string]bool {
 }
 
 // BrewHas reports whether a brew formula is installed.
-func (e *Env) BrewHas(formula string) bool {
-	return e.hasBrew && e.brewFormulae()[formula]
+func (e *Env) BrewHas(formula string) (bool, error) {
+	formulae, err := e.brewFormulae()
+	return formulae[formula], err
 }
 
-func (e *Env) loadBrewFormulae() map[string]bool {
+func (e *Env) loadBrewFormulae() (map[string]bool, error) {
 	if !e.hasBrew {
-		return nil
+		return nil, nil
 	}
 	// Fast path: an installed formula is a non-empty directory under the Cellar
 	// (each subdirectory is an installed version), so one directory listing
 	// replaces a `brew list` subprocess (~0.5s of Ruby startup). See brewfs.go.
 	if formulae := cellarFormulae(brewCellarDir()); formulae != nil {
-		return formulae
+		return formulae, nil
 	}
 	// One `brew list` instead of a `brew list <formula>` per agent (brew is slow
 	// to cold-start); each line is "<formula> <version> [more versions]".
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"brew", "list", "--formula", "--versions"}, 0)
+	out, exitCode, err := e.probe("brew", "list", "--formula", "--versions")
 	if exitCode != 0 {
-		return nil
+		return nil, err
 	}
-	return firstColumn(out)
+	return firstColumn(out), nil
 }
 
 func normalizePipName(name string) string {
@@ -645,20 +665,21 @@ func normalizePipName(name string) string {
 }
 
 // PipHas reports whether a pip package is installed (name-normalized).
-func (e *Env) PipHas(pkg string) bool {
-	return e.hasPython && e.pipPkgs()[normalizePipName(pkg)]
+func (e *Env) PipHas(pkg string) (bool, error) {
+	pkgs, err := e.pipPkgs()
+	return pkgs[normalizePipName(pkg)], err
 }
 
-func (e *Env) loadPipPkgs() map[string]bool {
+func (e *Env) loadPipPkgs() (map[string]bool, error) {
 	if !e.hasPython {
-		return nil
+		return nil, nil
 	}
 	// One `pip list` instead of a `pip show <pkg>` per agent. Names are normalized
 	// (lowercase, "_"->"-") to match pip's own canonicalization. Unlike npm/pnpm,
 	// a nonzero exit means pip itself failed, so it is treated as "no answer".
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"python3", "-m", "pip", "list", "--format", "freeze"}, 0)
+	out, exitCode, err := e.probe("python3", "-m", "pip", "list", "--format", "freeze")
 	if exitCode != 0 {
-		return nil
+		return nil, err
 	}
 	pkgs := map[string]bool{}
 	for line := range strings.Lines(out) {
@@ -667,32 +688,34 @@ func (e *Env) loadPipPkgs() map[string]bool {
 			pkgs[normalizePipName(name)] = true
 		}
 	}
-	return pkgs
+	return pkgs, nil
 }
 
 // VscodeHas reports whether a VS Code extension is installed (case-insensitive).
-func (e *Env) VscodeHas(extID string) bool {
-	_, ok := e.getCodeExts()[strings.ToLower(strings.TrimSpace(extID))]
-	return ok
+func (e *Env) VscodeHas(extID string) (bool, error) {
+	exts, err := e.getCodeExts()
+	_, ok := exts[strings.ToLower(strings.TrimSpace(extID))]
+	return ok, err
 }
 
 // VscodeVersion returns the installed version of a VS Code extension, or "".
 func (e *Env) VscodeVersion(extID string) string {
-	return e.getCodeExts()[strings.ToLower(strings.TrimSpace(extID))]
+	exts, _ := e.getCodeExts()
+	return exts[strings.ToLower(strings.TrimSpace(extID))]
 }
 
-func (e *Env) getCodeExts() map[string]string {
+func (e *Env) getCodeExts() (map[string]string, error) {
 	e.codeExtsMu.Lock()
 	defer e.codeExtsMu.Unlock()
 	if !e.codeExtsLoaded {
-		exts := e.loadCodeExtensions()
-		if e.baseCtx().Err() != nil {
-			return nil
+		exts, err := e.loadCodeExtensions()
+		if errors.Is(e.baseCtx().Err(), context.Canceled) {
+			return nil, nil
 		}
-		e.codeExts = exts
+		e.codeExts, e.codeExtsErr = exts, err
 		e.codeExtsLoaded = true
 	}
-	return e.codeExts
+	return e.codeExts, e.codeExtsErr
 }
 
 // RefreshCodeExtensions clears the cached VS Code extensions map so subsequent
@@ -704,16 +727,19 @@ func (e *Env) RefreshCodeExtensions() {
 	e.codeExtsMu.Unlock()
 }
 
-func (e *Env) loadCodeExtensions() map[string]string {
+func (e *Env) loadCodeExtensions() (map[string]string, error) {
 	if e.codeCmd == "" {
-		return nil
+		return nil, nil
 	}
 	// Fast path: read the extensions manifest VS Code itself maintains instead
 	// of spawning its CLI (see vscodeext.go).
 	if exts := readCodeExtensions(codeExtensionsDir(e.codeCmd)); exts != nil {
-		return exts
+		return exts, nil
 	}
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{e.codeCmd, "--list-extensions", "--show-versions"}, 0)
+	out, _, err := e.probe(e.codeCmd, "--list-extensions", "--show-versions")
+	if err != nil {
+		return nil, err
+	}
 	exts := map[string]string{}
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
@@ -730,40 +756,38 @@ func (e *Env) loadCodeExtensions() map[string]string {
 		}
 		exts[id] = strings.TrimSpace(line[idx+1:])
 	}
-	return exts
+	return exts, nil
 }
 
 // HelpMatches reports whether `<binary> --help` succeeds and contains the given
 // identifying substring (cached). An empty contains always matches.
-func (e *Env) HelpMatches(binary, contains string) bool {
+func (e *Env) HelpMatches(binary, contains string) (bool, error) {
 	if strings.TrimSpace(contains) == "" {
-		return true
+		return true, nil
 	}
 	if binary == "" {
-		return false
+		return false, nil
 	}
 	path := e.binaryPath(binary)
 	cacheKey := binary + "\x00" + path + "\x00" + contains
 	e.mu.Lock()
 	if ok, found := e.helpChecks[cacheKey]; found {
 		e.mu.Unlock()
-		return ok
+		return ok, nil
 	}
 	e.mu.Unlock()
 
-	if e.baseCtx().Err() != nil {
-		return false
-	}
-	out, exitCode, _, _ := runner.Run(e.baseCtx(), []string{binary, "--help"}, 0)
-	if e.baseCtx().Err() != nil {
-		return false
+	args := []string{binary, "--help"}
+	out, exitCode, _, err := runner.Run(e.baseCtx(), args, e.Timeout)
+	if err := timeoutError(err, args); err != nil || e.baseCtx().Err() != nil {
+		return false, err
 	}
 	ok := exitCode == 0 && strings.Contains(out, contains)
 
 	e.mu.Lock()
 	e.helpChecks[cacheKey] = ok
 	e.mu.Unlock()
-	return ok
+	return ok, nil
 }
 
 // PackageQuery identifies one node package version lookup.

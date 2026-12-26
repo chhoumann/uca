@@ -2,6 +2,7 @@ package agentspec
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,27 +29,41 @@ type fakeEnv struct {
 	vscodeSet map[string]bool
 	help      map[string]bool // key: binary+"|"+contains
 	err       error
+	timedOut  map[string]bool // lookups that ran out of time, by manager or binary
 }
 
-func (f fakeEnv) NodePackageForBinary(n string) string          { return f.pkgForBin[n] }
-func (f fakeEnv) HasBinary(n string) bool                       { return f.bins[n] }
-func (f fakeEnv) HasNodeManager(k agents.Kind) bool             { return f.nodeMgrs[k] }
-func (f fakeEnv) NodeManagerForBinary(n string) agents.Kind     { return f.mgrForBin[n] }
-func (f fakeEnv) NodeBinHasBinary(k agents.Kind, n string) bool { return f.binInMgr[string(k)+"|"+n] }
-func (f fakeEnv) NodeManagerForPackage(p string) agents.Kind    { return f.mgrForPkg[p] }
-func (f fakeEnv) HasBrew() bool                                 { return f.brew }
-func (f fakeEnv) BrewHas(x string) bool                         { return f.brewSet[x] }
-func (f fakeEnv) HasPython() bool                               { return f.python }
-func (f fakeEnv) PipHas(x string) bool                          { return f.pipSet[x] }
-func (f fakeEnv) HasUv() bool                                   { return f.uv }
-func (f fakeEnv) UvHas(x string) bool                           { return f.uvSet[x] }
-func (f fakeEnv) CodeCmd() string                               { return f.code }
-func (f fakeEnv) VscodeHas(x string) bool                       { return f.vscodeSet[x] }
-func (f fakeEnv) HelpMatches(b, c string) bool {
-	if c == "" {
-		return true
+func (f fakeEnv) late(lookup string) error {
+	if f.timedOut[lookup] {
+		return errors.New("`" + lookup + "` ran out of time")
 	}
-	return f.help[b+"|"+c]
+	return nil
+}
+
+func (f fakeEnv) NodePackageForBinary(n string) string { return f.pkgForBin[n] }
+func (f fakeEnv) HasBinary(n string) bool              { return f.bins[n] }
+func (f fakeEnv) HasNodeManager(k agents.Kind) bool    { return f.nodeMgrs[k] }
+func (f fakeEnv) NodeManagerForBinary(n string) (agents.Kind, error) {
+	return f.mgrForBin[n], f.late("node bin")
+}
+func (f fakeEnv) NodeBinHasBinary(k agents.Kind, n string) (bool, error) {
+	return f.binInMgr[string(k)+"|"+n], f.late("node bin")
+}
+func (f fakeEnv) NodeManagerForPackage(p string) (agents.Kind, error) {
+	return f.mgrForPkg[p], f.late("node list")
+}
+func (f fakeEnv) HasBrew() bool                    { return f.brew }
+func (f fakeEnv) BrewHas(x string) (bool, error)   { return f.brewSet[x], f.late("brew") }
+func (f fakeEnv) HasPython() bool                  { return f.python }
+func (f fakeEnv) PipHas(x string) (bool, error)    { return f.pipSet[x], f.late("pip") }
+func (f fakeEnv) HasUv() bool                      { return f.uv }
+func (f fakeEnv) UvHas(x string) (bool, error)     { return f.uvSet[x], f.late("uv") }
+func (f fakeEnv) CodeCmd() string                  { return f.code }
+func (f fakeEnv) VscodeHas(x string) (bool, error) { return f.vscodeSet[x], f.late("vscode") }
+func (f fakeEnv) HelpMatches(b, c string) (bool, error) {
+	if c == "" {
+		return true, nil
+	}
+	return f.help[b+"|"+c], f.late(b)
 }
 func (f fakeEnv) Err() error { return f.err }
 
@@ -307,5 +322,42 @@ func TestResolveCanceledEnvSurfacesCanceledNotMissing(t *testing.T) {
 	r := Resolve(agentByName(t, "amp"), fakeEnv{err: context.Canceled})
 	if r.Cmd != nil || r.Reason != agents.ReasonCanceled {
 		t.Fatalf("Resolve on canceled env = %#v, want Reason=%q", r, agents.ReasonCanceled)
+	}
+}
+
+// A lookup that ran out of time is unknown, not "not installed there": trying
+// the next strategy instead could install a second copy.
+func TestResolveDoesNotGuessAfterTimeout(t *testing.T) {
+	npmPnpm := map[agents.Kind]bool{agents.KindNpm: true, agents.KindPnpm: true}
+	for _, tc := range []struct {
+		name, agent, late string
+		env               fakeEnv
+		want              []string // nil: skipped with the reason timeout
+	}{
+		{"brew before npm", "copilot", "brew", fakeEnv{brew: true, nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"copilot": agents.KindNpm}}, nil},
+		{"npm list before native", "droid", "node list", fakeEnv{nodeMgrs: npmPnpm}, nil},
+		{"npm list before pnpm", "codex", "node list", fakeEnv{nodeMgrs: npmPnpm, binInMgr: map[string]bool{"pnpm|codex": true}}, nil},
+		{"uv before pip", "aider", "uv", fakeEnv{uv: true, python: true, pipSet: map[string]bool{"aider-chat": true}}, nil},
+		{"pip", "aider", "pip", fakeEnv{python: true}, nil},
+		{"vscode", "roocode", "vscode", fakeEnv{code: "code"}, nil},
+		{"agent --help before cursor-agent", "cursor", "agent", fakeEnv{bins: map[string]bool{"agent": true, "cursor-agent": true}}, nil},
+		{"bin dirs", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm}, nil},
+		{"bin dirs, one matched", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindNpm}, mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindNpm}}, nil},
+		{"earlier strategy already matched", "aider", "pip", fakeEnv{uv: true, uvSet: map[string]bool{"aider-chat": true}, python: true}, []string{"uv", "tool", "install", "--force", "--python", "python3.12", "--with", "pip", "aider-chat@latest"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := tc.env
+			if env.bins == nil {
+				env.bins = map[string]bool{tc.agent: true}
+			}
+			env.timedOut = map[string]bool{tc.late: true}
+			r := Resolve(agentByName(t, tc.agent), env)
+			if !reflect.DeepEqual(r.Cmd, tc.want) {
+				t.Fatalf("cmd = %q, want %q", r.Cmd, tc.want)
+			}
+			if tc.want == nil && (r.Reason != agents.ReasonTimeout || !strings.Contains(r.Detail, tc.late)) {
+				t.Fatalf("reason %q, detail %q, want a timeout naming %q", r.Reason, r.Detail, tc.late)
+			}
+		})
 	}
 }

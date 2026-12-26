@@ -57,7 +57,8 @@ func printHelp(w io.Writer, style ui.Style) {
       --serial          update agents one at a time
       --safe            one at a time, or N at a time with --concurrency N
       --concurrency N   run at most N updates at once (default 0, no limit)
-      --timeout TIME    stop after this long (default 0, no limit)
+      --timeout TIME    limit each update and lookup, or the whole run with
+                        --check and --dry-run (default 0, no limit)
 
 %s
       --explain         also show how each agent was found
@@ -80,8 +81,8 @@ func printHelp(w io.Writer, style ui.Style) {
   (default <user-config-dir>/uca/config.json). NO_COLOR turns color off.
 
 %s
-  0 success, 1 an update failed, 2 bad option, config, or agent selection,
-  10 --check found outdated agents, 130 interrupted
+  0 success, 1 an update failed or ran out of time, 2 bad option, config, or
+  agent selection, 10 --check found outdated agents, 130 interrupted
 `, h("Usage:"), h("Preview"), h("Select"), h("Run"), h("Output"), h("Examples"),
 		h("Agents"), ui.Wrap(strings.Join(names, ", "), 2, helpWidth), h("Environment"), h("Exit codes"))
 }

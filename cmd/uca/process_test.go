@@ -4,6 +4,9 @@ package main
 
 import (
 	"bytes"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,6 +256,194 @@ func TestUsageErrorIsShort(t *testing.T) {
 	} {
 		if _, out, errOut := runUCA(t, args); out != "" || errOut != want {
 			t.Errorf("uca %s:\nstdout %q\nstderr %q\nwant   %q", args, out, errOut, want)
+		}
+	}
+}
+
+// --timeout also bounds what uca looks up around the updates. One agent's stuck
+// lookup costs that lookup only: every update that uca can name still runs.
+func TestTimeoutCoversLookups(t *testing.T) {
+	dir := fakeMachine(t)
+	const hang = "exec /bin/sleep 8"
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(8 * time.Second):
+		}
+	}))
+	defer registry.Close()
+	t.Setenv("UCA_NO_REGISTRY_HTTP", "")
+	t.Setenv("npm_config_registry", registry.URL)
+	// uca asks the registry only about packages whose installed version it can read.
+	pkgDir := filepath.Join(dir, "lib", "node_modules", "@openai", "codex")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"0.178.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(dir, "installed")
+	updated := filepath.Join(dir, "amp-updated")
+	for name, body := range map[string]string{
+		"npm":   "case \"$1\" in install) echo \"$*\" >> '" + installed + "' ;; prefix) echo '" + dir + "' ;; list) echo '{\"dependencies\":{\"@openai/codex\":{}}}' ;; view) " + hang + " ;; esac",
+		"droid": "case \"$1\" in --version) " + hang + " ;; update) echo updated ;; esac",
+		"amp":   "case \"$1\" in --version) [ -e '" + updated + "' ] && " + hang + "; echo 1.0.0 ;; update) : > '" + updated + "' ;; esac",
+		"agent": hang,
+	} {
+		writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+	}
+
+	start := time.Now()
+	code, out, _ := runUCA(t, "--timeout 1s --only claude,codex,droid,amp,cursor")
+	if took := time.Since(start); took > 6*time.Second {
+		t.Fatalf("uca took %s with --timeout 1s", took)
+	}
+	want := "amp: unknown 1.0.0 -> unknown\n" +
+		"claude: updated 2.1.353 -> 2.1.354\n" +
+		"codex: unchanged 0.178.1\n" +
+		"droid: updated version unknown\n" +
+		"cursor: skipped (timeout)\n" +
+		"updated: claude droid\nunknown: amp\nunchanged: codex\nskipped (timeout): cursor\n"
+	if got := timeRe.ReplaceAllString(out, ""); code != 1 || got != want {
+		t.Fatalf("exit %d, output:\n%s\nwant exit 1 and:\n%s", code, got, want)
+	}
+	if got := string(mustRead(t, installed)); got != "install -g @openai/codex@latest\n" {
+		t.Fatalf("npm ran %q", got)
+	}
+}
+
+// slowly is a fake command that answers, but not within a --timeout of 1s.
+func slowly(answer string) string { return "/bin/sleep 3; " + answer }
+
+// The listing that would say who owns the agent is slower than --timeout. uca
+// must not fall through to another way of updating it: that could install a
+// second copy.
+func TestTimeoutDoesNotChangeUpdateMethod(t *testing.T) {
+	for _, tc := range []struct {
+		agent   string
+		listing string            // the lookup that is too slow
+		scripts map[string]string // on top of a fake npm whose bin dir holds the agent
+	}{
+		{agent: "copilot", listing: "brew list --formula --versions", scripts: map[string]string{"brew": slowly("echo copilot-cli 0.9.0")}},
+		{agent: "codex", listing: "npm list -g --depth=0 --json", scripts: map[string]string{
+			"npm":  "case \"$1\" in prefix) echo \"${PATH%/bin}\" ;; list) " + slowly("echo '{\"dependencies\":{\"@openai/codex\":{}}}'") + " ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac",
+			"pnpm": "case \"$1\" in bin) echo \"$PATH\" ;; list) echo '[{\"dependencies\":{\"@openai/codex\":{}}}]' ;; *) echo \"pnpm $*\" >> \"$PATH/ran\" ;; esac"}},
+		{agent: "droid", listing: "npm list -g --depth=0 --json", scripts: map[string]string{
+			"npm": "case \"$1\" in prefix) echo /nowhere ;; list) " + slowly("echo '{\"dependencies\":{\"droid\":{}}}'") + " ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac"}},
+	} {
+		for _, mode := range []struct {
+			args, want string
+			code       int
+		}{
+			{"--explain", "AGENT: skipped (timeout)\n  info: `LISTING` ran out of time, so uca cannot tell how to update it\nskipped (timeout): AGENT\n", 1},
+			{"--dry-run", "AGENT: skipped (timeout)\nskipped (timeout): AGENT\n", 0},
+			{"--check", "AGENT  unknown (timeout)\nunknown: AGENT\n", 0},
+		} {
+			if mode.args != "--explain" && tc.agent != "copilot" {
+				continue // the modes share the resolver
+			}
+			t.Run(tc.agent+" "+mode.args, func(t *testing.T) {
+				fakeMachine(t)
+				dir := filepath.Join(t.TempDir(), "bin")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir)
+				scripts := map[string]string{
+					"npm":    "case \"$1\" in prefix) echo \"${PATH%/bin}\" ;; list) echo '{}' ;; *) echo \"npm $*\" >> \"$PATH/ran\" ;; esac",
+					tc.agent: "case \"$1\" in --version) echo 0.9.0 ;; *) echo \"" + tc.agent + " $*\" >> \"$PATH/ran\" ;; esac",
+				}
+				maps.Copy(scripts, tc.scripts)
+				for name, body := range scripts {
+					writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+				}
+				code, out, _ := runUCA(t, "--timeout 1s --only "+tc.agent+" "+mode.args)
+				if ran, err := os.ReadFile(filepath.Join(dir, "ran")); err == nil {
+					t.Fatalf("uca guessed how to update %s and ran %q", tc.agent, ran)
+				}
+				want := strings.NewReplacer("AGENT", tc.agent, "LISTING", tc.listing).Replace(mode.want)
+				if code != mode.code || out != want {
+					t.Fatalf("exit %d, want %d; output:\n%s\nwant:\n%s", code, mode.code, out, want)
+				}
+			})
+		}
+	}
+}
+
+// Each lookup has the whole limit to itself. Together these take longer than
+// it, and the current codex must still be recognized as current.
+func TestSlowVersionLeavesTimeForLatest(t *testing.T) {
+	dir := fakeMachine(t)
+	pkgDir := filepath.Join(dir, "lib", "node_modules", "@openai", "codex")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"0.179.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, dir, "codex", "#!/bin/sh\n/bin/sleep 1.2; echo 0.179.0\n")
+	writeExec(t, dir, "npm", "#!/bin/sh\ncase \"$1\" in prefix) echo '"+dir+"' ;; view) /bin/sleep 1.2; echo 0.179.0 ;; install) : > '"+dir+"/installed' ;; esac\n")
+	code, out, _ := runUCA(t, "--timeout 2s --only codex")
+	if fileExists(filepath.Join(dir, "installed")) {
+		t.Fatalf("uca reinstalled a current codex; output:\n%s", out)
+	}
+	if code != 0 || out != "codex: unchanged 0.179.0\nunchanged: codex\n" {
+		t.Fatalf("exit %d, output %q", code, out)
+	}
+}
+
+// npm's bin dir holds codex, but as a link into pnpm's, so pnpm owns it. While
+// pnpm has not answered, npm listing the package too does not settle that.
+func TestTimeoutDoesNotPickOtherManager(t *testing.T) {
+	for _, tc := range []struct{ name, args, pnpm, want, ran string }{
+		{"pnpm answers", "", "", "codex: unchanged 0.9.0\nunchanged: codex\n", "pnpm add -g @openai/codex@latest\n"},
+		{"pnpm hangs", "--timeout 1s ", "exec /bin/sleep 5", "codex: skipped (timeout)\nskipped (timeout): codex\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMachine(t)
+			prefix := t.TempDir()
+			bin, library := filepath.Join(prefix, "bin"), filepath.Join(prefix, "home-library", "pnpm")
+			for _, dir := range []string{bin, library} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeExec(t, library, "codex", "#!/bin/sh\necho 0.9.0\n")
+			if err := os.Symlink(filepath.Join(library, "codex"), filepath.Join(bin, "codex")); err != nil {
+				t.Fatal(err)
+			}
+			const list = "{\"dependencies\":{\"@openai/codex\":{}}}"
+			ran := filepath.Join(prefix, "ran")
+			writeExec(t, bin, "npm", "#!/bin/sh\ncase \"$1\" in prefix) echo '"+prefix+"' ;; list) echo '"+list+"' ;; install) echo \"npm $*\" >> '"+ran+"' ;; esac\n")
+			writeExec(t, bin, "pnpm", "#!/bin/sh\n"+tc.pnpm+"\ncase \"$1\" in bin) echo '"+library+"' ;; list) echo '["+list+"]' ;; add) echo \"pnpm $*\" >> '"+ran+"' ;; esac\n")
+			t.Setenv("PATH", bin)
+			code, out, _ := runUCA(t, tc.args+"--only codex")
+			if got, _ := os.ReadFile(ran); string(got) != tc.ran {
+				t.Fatalf("ran %q, want %q", got, tc.ran)
+			}
+			wantCode := 0
+			if tc.ran == "" {
+				wantCode = 1
+			}
+			if got := timeRe.ReplaceAllString(out, ""); code != wantCode || got != tc.want {
+				t.Fatalf("exit %d, want %d; output %q, want %q", code, wantCode, got, tc.want)
+			}
+		})
+	}
+}
+
+// 124 is what uca calls a command that ran out of time, but a manager can also
+// exit with it by itself. That is an ordinary failure.
+func TestManagerExiting124IsNotTimeout(t *testing.T) {
+	dir := fakeMachine(t)
+	for name, body := range map[string]string{"npm": "exit 124", "uv": "exit 124", "aider": "echo 0.9.0", "droid": "echo 0.9.0"} {
+		writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+	}
+	const want = "droid: unchanged 0.9.0\naider: skipped (manual install)\nunchanged: droid\nskipped (manual install): aider\n"
+	for _, args := range []string{"", "--timeout 20s "} {
+		code, out, _ := runUCA(t, args+"--only droid,aider")
+		if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != want {
+			t.Errorf("uca %s: exit %d, output:\n%s\nwant:\n%s", args, code, got, want)
 		}
 	}
 }
