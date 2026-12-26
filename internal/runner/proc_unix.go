@@ -3,6 +3,8 @@
 package runner
 
 import (
+	"bytes"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -18,8 +20,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 		if cmd.Process == nil {
 			return nil
 		}
-		// A negative pid targets the whole process group led by the child.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		if err := killProcessGroup(cmd); err != nil {
 			// Fall back to killing just the process if the group is gone.
 			return cmd.Process.Kill()
 		}
@@ -27,12 +28,35 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-// cleanupProcessGroup kills any remaining processes in the child's process
-// group after the direct child has exited so orphaned grandchildren cannot hold
-// inherited output pipes open.
-func cleanupProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
+func killProcessGroup(cmd *exec.Cmd) error {
+	// A negative pid targets the whole process group led by the child.
+	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// drainPipe appends what is buffered in the pipe to out without blocking. It
+// takes one full pipe at most: whatever the command left there is within that,
+// and a process it left running could go on writing forever.
+func drainPipe(pr *os.File, out *bytes.Buffer) {
+	conn, err := pr.SyscallConn()
+	if err != nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	// A Linux pipe holds 16 pages (PIPE_DEF_BUFFERS), whatever the page size. A
+	// macOS pipe holds at most 64 KiB (BIG_PIPE_SIZE), which is never more.
+	buf := make([]byte, 16*os.Getpagesize())
+	n := 0
+	// Control, unlike Read, ignores the expired deadline and never waits.
+	_ = conn.Control(func(fd uintptr) {
+		for n < len(buf) {
+			read, err := syscall.Read(int(fd), buf[n:])
+			if err == syscall.EINTR {
+				continue
+			}
+			if read <= 0 {
+				return
+			}
+			n += read
+		}
+	})
+	out.Write(buf[:n])
 }
