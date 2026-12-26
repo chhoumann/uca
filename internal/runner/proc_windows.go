@@ -13,6 +13,8 @@ import (
 // context cancellation (kill the child) is used as-is.
 func configureProcessGroup(cmd *exec.Cmd) {}
 
+func killProcessGroup(cmd *exec.Cmd) error { return nil }
+
 // drainPipe has nothing to do on Windows: pipes there have no read deadline, so
 // the copy only ends at EOF.
 func drainPipe(pr *os.File, out *bytes.Buffer) {}

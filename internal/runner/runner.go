@@ -81,6 +81,11 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 	}()
 
 	err = cmd.Wait()
+	if err != nil && cmdCtx.Err() != nil {
+		// A child forked while the group was being killed can miss that signal,
+		// so signal the group once more now that the command itself is gone.
+		_ = killProcessGroup(cmd)
+	}
 	// A process the command left running can hold the pipe open for as long as
 	// it lives, so do not wait for EOF. All the command's own output is already
 	// in the pipe: stop the copy, then take what is left.
