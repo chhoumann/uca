@@ -48,9 +48,6 @@ func (f fakeEnv) NodeManagerForBinary(n string) (agents.Kind, error) {
 func (f fakeEnv) NodeBinHasBinary(k agents.Kind, n string) (bool, error) {
 	return f.binInMgr[string(k)+"|"+n], f.late("node bin")
 }
-func (f fakeEnv) NodeManagerHasPackage(k agents.Kind, p string) (bool, error) {
-	return f.mgrForPkg[p] == k, f.late(string(k) + " list")
-}
 func (f fakeEnv) NodeManagerForPackage(p string) (agents.Kind, error) {
 	return f.mgrForPkg[p], f.late("node list")
 }
@@ -345,10 +342,7 @@ func TestResolveDoesNotGuessAfterTimeout(t *testing.T) {
 		{"vscode", "roocode", "vscode", fakeEnv{code: "code"}, nil},
 		{"agent --help before cursor-agent", "cursor", "agent", fakeEnv{bins: map[string]bool{"agent": true, "cursor-agent": true}}, nil},
 		{"bin dirs", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm}, nil},
-		{"npm bin dir, not listed", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindNpm}}, nil},
-		{"pnpm bin dir and list, npm unknown", "codex", "node bin, npm list", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindPnpm}, mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindPnpm}}, nil},
-		{"pnpm bin dir and list, not in npm", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindPnpm}, mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindPnpm}}, []string{"pnpm", "add", "-g", "@openai/codex@latest"}},
-		{"npm bin dir and list, pnpm unknown", "codex", "node bin, pnpm list", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindNpm}, mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindNpm}}, []string{"npm", "install", "-g", "@openai/codex@latest"}},
+		{"bin dirs, one matched", "codex", "node bin", fakeEnv{nodeMgrs: npmPnpm, mgrForBin: map[string]agents.Kind{"codex": agents.KindNpm}, mgrForPkg: map[string]agents.Kind{"@openai/codex": agents.KindNpm}}, nil},
 		{"earlier strategy already matched", "aider", "pip", fakeEnv{uv: true, uvSet: map[string]bool{"aider-chat": true}, python: true}, []string{"uv", "tool", "install", "--force", "--python", "python3.12", "--with", "pip", "aider-chat@latest"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -356,16 +350,13 @@ func TestResolveDoesNotGuessAfterTimeout(t *testing.T) {
 			if env.bins == nil {
 				env.bins = map[string]bool{tc.agent: true}
 			}
-			env.timedOut = map[string]bool{}
-			for late := range strings.SplitSeq(tc.late, ", ") {
-				env.timedOut[late] = true
-			}
+			env.timedOut = map[string]bool{tc.late: true}
 			r := Resolve(agentByName(t, tc.agent), env)
 			if !reflect.DeepEqual(r.Cmd, tc.want) {
 				t.Fatalf("cmd = %q, want %q", r.Cmd, tc.want)
 			}
-			if tc.want == nil && (r.Reason != agents.ReasonTimeout || !strings.Contains(r.Detail, "ran out of time")) {
-				t.Fatalf("reason %q, detail %q, want a timeout", r.Reason, r.Detail)
+			if tc.want == nil && (r.Reason != agents.ReasonTimeout || !strings.Contains(r.Detail, tc.late)) {
+				t.Fatalf("reason %q, detail %q, want a timeout naming %q", r.Reason, r.Detail, tc.late)
 			}
 		})
 	}

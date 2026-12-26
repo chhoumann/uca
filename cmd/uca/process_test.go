@@ -391,3 +391,59 @@ func TestSlowVersionLeavesTimeForLatest(t *testing.T) {
 		t.Fatalf("exit %d, output %q", code, out)
 	}
 }
+
+// npm's bin dir holds codex, but as a link into pnpm's, so pnpm owns it. While
+// pnpm has not answered, npm listing the package too does not settle that.
+func TestTimeoutDoesNotPickOtherManager(t *testing.T) {
+	for _, tc := range []struct{ name, args, pnpm, want, ran string }{
+		{"pnpm answers", "", "", "codex: unchanged 0.9.0\nunchanged: codex\n", "pnpm add -g @openai/codex@latest\n"},
+		{"pnpm hangs", "--timeout 1s ", "exec /bin/sleep 5", "codex: skipped (timeout)\nskipped (timeout): codex\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMachine(t)
+			prefix := t.TempDir()
+			bin, library := filepath.Join(prefix, "bin"), filepath.Join(prefix, "home-library", "pnpm")
+			for _, dir := range []string{bin, library} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeExec(t, library, "codex", "#!/bin/sh\necho 0.9.0\n")
+			if err := os.Symlink(filepath.Join(library, "codex"), filepath.Join(bin, "codex")); err != nil {
+				t.Fatal(err)
+			}
+			const list = "{\"dependencies\":{\"@openai/codex\":{}}}"
+			ran := filepath.Join(prefix, "ran")
+			writeExec(t, bin, "npm", "#!/bin/sh\ncase \"$1\" in prefix) echo '"+prefix+"' ;; list) echo '"+list+"' ;; install) echo \"npm $*\" >> '"+ran+"' ;; esac\n")
+			writeExec(t, bin, "pnpm", "#!/bin/sh\n"+tc.pnpm+"\ncase \"$1\" in bin) echo '"+library+"' ;; list) echo '["+list+"]' ;; add) echo \"pnpm $*\" >> '"+ran+"' ;; esac\n")
+			t.Setenv("PATH", bin)
+			code, out, _ := runUCA(t, tc.args+"--only codex")
+			if got, _ := os.ReadFile(ran); string(got) != tc.ran {
+				t.Fatalf("ran %q, want %q", got, tc.ran)
+			}
+			wantCode := 0
+			if tc.ran == "" {
+				wantCode = 1
+			}
+			if got := timeRe.ReplaceAllString(out, ""); code != wantCode || got != tc.want {
+				t.Fatalf("exit %d, want %d; output %q, want %q", code, wantCode, got, tc.want)
+			}
+		})
+	}
+}
+
+// 124 is what uca calls a command that ran out of time, but a manager can also
+// exit with it by itself. That is an ordinary failure.
+func TestManagerExiting124IsNotTimeout(t *testing.T) {
+	dir := fakeMachine(t)
+	for name, body := range map[string]string{"npm": "exit 124", "uv": "exit 124", "aider": "echo 0.9.0", "droid": "echo 0.9.0"} {
+		writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+	}
+	const want = "droid: unchanged 0.9.0\naider: skipped (manual install)\nunchanged: droid\nskipped (manual install): aider\n"
+	for _, args := range []string{"", "--timeout 20s "} {
+		code, out, _ := runUCA(t, args+"--only droid,aider")
+		if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != want {
+			t.Errorf("uca %s: exit %d, output:\n%s\nwant:\n%s", args, code, got, want)
+		}
+	}
+}

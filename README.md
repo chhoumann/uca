@@ -145,7 +145,7 @@ Output
 During updates, `--timeout` limits each update command on its own, and each version, installer, and registry lookup around it. With `--check` and `--dry-run` it limits the whole run.
 
 - If a version or registry lookup runs out of time, the update still runs.
-- If `uca` runs out of time finding out how an agent was installed, it does not guess: the agent is skipped with the reason `timeout`, and the exit code is `1`.
+- If `uca` runs out of time finding out how an agent was installed, it does not guess. It skips that agent with the reason `timeout` and exits with code `1`. `--dry-run` and `--check` give the same reason, but it does not change their exit code.
 
 </details>
 

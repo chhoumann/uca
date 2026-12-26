@@ -65,7 +65,6 @@ type Env interface {
 	NodePackageForBinary(name string) string
 	NodeBinHasBinary(kind agents.Kind, name string) (bool, error)
 	NodeManagerForPackage(pkg string) (agents.Kind, error)
-	NodeManagerHasPackage(kind agents.Kind, pkg string) (bool, error)
 	HasBrew() bool
 	BrewHas(formula string) (bool, error)
 	HasPython() bool
@@ -200,23 +199,6 @@ func (r *resolver) vscode(s agents.UpdateStrategy) Resolved {
 	return Resolved{Cmd: []string{code, "--install-extension", s.ExtensionID, "--force"}, Detail: fmt.Sprintf("VS Code extension %s installed (via %s)", s.ExtensionID, code), Pkg: s.ExtensionID}
 }
 
-// nodeManagerCertain reports whether the matched manager is the right one even
-// though the bin dir of another is unknown. If that one turned out to be the same
-// dir, the package lists would decide, and then the order of the strategies. So
-// the matched manager must list the package, and none before it may.
-func (r *resolver) nodeManagerCertain(pkg string) bool {
-	for _, s := range r.agent.Strategies {
-		has, err := r.env.NodeManagerHasPackage(s.Kind, pkg)
-		if s.Kind == r.nodeManager {
-			return has
-		}
-		if has || err != nil {
-			return false
-		}
-	}
-	return false
-}
-
 func (r *resolver) node(s agents.UpdateStrategy) Resolved {
 	binary := r.agent.Binary
 	if binary == "" || s.Package == "" || !r.env.HasNodeManager(s.Kind) {
@@ -231,7 +213,7 @@ func (r *resolver) node(s agents.UpdateStrategy) Resolved {
 	if r.packageOwner != "" && r.packageOwner != s.Package {
 		return Resolved{}
 	}
-	if r.nodeManagerErr != nil && !r.nodeManagerCertain(s.Package) {
+	if r.nodeManagerErr != nil {
 		return unknown(r.nodeManagerErr)
 	}
 	detail := fmt.Sprintf("%s global bin has %s; updating package %s via %s", s.Kind, binary, s.Package, s.Kind)

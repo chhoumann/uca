@@ -183,7 +183,7 @@ func TestDetectionAfterLongLine(t *testing.T) {
 		"code":    banner + "echo 'pub.target@1.2.3'",
 	})
 	for manager, has := range map[string]func(string) (bool, error){
-		"yarn": func(pkg string) (bool, error) { return env.NodeManagerHasPackage(agents.KindYarn, pkg) },
+		"yarn": func(pkg string) (bool, error) { return env.nodeManagerHasPackage(agents.KindYarn, pkg) },
 		"uv":   env.UvHas,
 		"brew": env.BrewHas,
 		"pip":  env.PipHas,

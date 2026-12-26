@@ -253,12 +253,12 @@ func (e *Env) Err() error {
 // when it ran out of time: then what it would have said is unknown, which must
 // not be mistaken for "not installed".
 func (e *Env) probe(args ...string) (string, int, error) {
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, e.Timeout)
-	return out, exitCode, timeoutError(exitCode, args)
+	out, exitCode, _, err := runner.RunStdout(e.baseCtx(), args, e.Timeout)
+	return out, exitCode, timeoutError(err, args)
 }
 
-func timeoutError(exitCode int, args []string) error {
-	if exitCode != runner.ExitCodeTimeout {
+func timeoutError(err error, args []string) error {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		return nil
 	}
 	return fmt.Errorf("`%s` ran out of time", strings.Join(args, " "))
@@ -322,8 +322,7 @@ func (e *Env) nodeBinDir(kind agents.Kind) (string, error) {
 	return "", nil
 }
 
-// NodeManagerHasPackage reports whether the manager's global list contains pkg.
-func (e *Env) NodeManagerHasPackage(kind agents.Kind, pkg string) (bool, error) {
+func (e *Env) nodeManagerHasPackage(kind agents.Kind, pkg string) (bool, error) {
 	if m := e.node[kind]; m != nil {
 		pkgs, err := m.pkgs()
 		return pkgs[pkg], err
@@ -417,7 +416,7 @@ func (e *Env) NodeManagerForPackage(pkg string) (agents.Kind, error) {
 			continue
 		}
 		wg.Go(func() {
-			found[i], errs[i] = e.NodeManagerHasPackage(def.kind, pkg)
+			found[i], errs[i] = e.nodeManagerHasPackage(def.kind, pkg)
 		})
 	}
 	wg.Wait()
@@ -779,8 +778,8 @@ func (e *Env) HelpMatches(binary, contains string) (bool, error) {
 	e.mu.Unlock()
 
 	args := []string{binary, "--help"}
-	out, exitCode, _, _ := runner.Run(e.baseCtx(), args, e.Timeout)
-	if err := timeoutError(exitCode, args); err != nil || e.baseCtx().Err() != nil {
+	out, exitCode, _, err := runner.Run(e.baseCtx(), args, e.Timeout)
+	if err := timeoutError(err, args); err != nil || e.baseCtx().Err() != nil {
 		return false, err
 	}
 	ok := exitCode == 0 && strings.Contains(out, contains)
