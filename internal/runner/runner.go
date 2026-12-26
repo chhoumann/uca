@@ -58,8 +58,7 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 
 	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
 	// Connecting Stdout (and optionally Stderr) directly to an *os.File pipe
-	// lets Wait return as soon as the direct child exits, while our reader
-	// drains buffered output cleanly without an arbitrary WaitDelay cutoff.
+	// lets Wait return as soon as the direct child exits.
 	cmd.Stdout = pw
 	if combined {
 		cmd.Stderr = pw
@@ -82,15 +81,12 @@ func run(ctx context.Context, args []string, timeout time.Duration, combined boo
 	}()
 
 	err = cmd.Wait()
-	select {
-	case <-copyDone:
-	default:
-		// If a grandchild in the child's process group inherited the write end
-		// of the pipe, terminate the remaining group so the pipe reaches EOF
-		// after all buffered bytes written by the child are drained.
-		cleanupProcessGroup(cmd)
-		<-copyDone
-	}
+	// A process the command left running can hold the pipe open for as long as
+	// it lives, so do not wait for EOF. All the command's own output is already
+	// in the pipe: stop the copy, then take what is left.
+	_ = pr.SetReadDeadline(time.Now())
+	<-copyDone
+	drainPipe(pr, &out)
 
 	duration := time.Since(start)
 	code := 0

@@ -3,6 +3,8 @@
 package runner
 
 import (
+	"bytes"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -27,12 +29,24 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-// cleanupProcessGroup kills any remaining processes in the child's process
-// group after the direct child has exited so orphaned grandchildren cannot hold
-// inherited output pipes open.
-func cleanupProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
+// drainPipe appends what is buffered in the pipe to out without blocking.
+func drainPipe(pr *os.File, out *bytes.Buffer) {
+	conn, err := pr.SyscallConn()
+	if err != nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	// Control, unlike Read, ignores the expired deadline and never waits.
+	_ = conn.Control(func(fd uintptr) {
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := syscall.Read(int(fd), buf)
+			if err == syscall.EINTR {
+				continue
+			}
+			if n <= 0 {
+				return
+			}
+			out.Write(buf[:n])
+		}
+	})
 }
