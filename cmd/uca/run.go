@@ -234,14 +234,16 @@ func prepare(ctx context.Context, task updateTask, env *detect.Env, opts options
 	var wg sync.WaitGroup
 	for _, w := range task {
 		wg.Go(func() {
+			latestCtx, cancel := env.Limit(ctx)
+			defer cancel()
 			var latest string
 			if (opts.DryRun && (agentspec.IsNodeKind(w.Method) || w.Method == agents.KindVSCode)) ||
 				(events != nil && agentspec.IsNodeKind(w.Method)) {
-				latest = w.Latest(ctx, env)
+				latest = w.Latest(latestCtx, env)
 			}
 			w.res.Before = <-w.before
 			w.res.After = version.FormatWithToken(w.res.Before, latest)
-			if !opts.Force && ctx.Err() == nil && w.upToDate(ctx, env, latest, opts.DryRun) {
+			if !opts.Force && ctx.Err() == nil && w.upToDate(latestCtx, env, latest, opts.DryRun) {
 				w.res.After = w.res.Before
 				w.res.Status = agents.StatusUnchanged
 				w.res.Explain = appendHint(w.res.Explain, "already at latest; use --force to run the update anyway")
@@ -453,7 +455,7 @@ func resolveWithVersion(ctx context.Context, a agents.Agent, env *detect.Env) (a
 		probe, cancel = context.WithCancel(ctx)
 		go func() {
 			defer cancel()
-			before <- runVersionCmd(probe, a.VersionCmd, !a.DisableVersionCache, false)
+			before <- runVersionCmd(probe, a.VersionCmd, env.Timeout, !a.DisableVersionCache, false)
 		}()
 	}
 	resolved := agentspec.Resolve(a, env)
@@ -477,10 +479,10 @@ func getVersion(ctx context.Context, agent agents.Agent, env *detect.Env, resolv
 	if len(cmd) == 0 && (agent.Binary == "" || env.HasBinary(agent.Binary)) {
 		cmd = agent.VersionCmd
 	}
-	return runVersionCmd(ctx, cmd, !agent.DisableVersionCache, refresh)
+	return runVersionCmd(ctx, cmd, env.Timeout, !agent.DisableVersionCache, refresh)
 }
 
-func runVersionCmd(ctx context.Context, args []string, useCache, refresh bool) string {
+func runVersionCmd(ctx context.Context, args []string, timeout time.Duration, useCache, refresh bool) string {
 	if len(args) == 0 {
 		return ""
 	}
@@ -489,7 +491,7 @@ func runVersionCmd(ctx context.Context, args []string, useCache, refresh bool) s
 			return v
 		}
 	}
-	out, code, _, _ := runner.Run(ctx, args, 0)
+	out, code, _, _ := runner.Run(ctx, args, timeout)
 	if ctx.Err() != nil {
 		return ""
 	}

@@ -57,7 +57,7 @@ func printHelp(w io.Writer, style ui.Style) {
       --serial          update agents one at a time
       --safe            one at a time, or N at a time with --concurrency N
       --concurrency N   run at most N updates at once (default 0, no limit)
-      --timeout TIME    stop after this long (default 0, no limit)
+      --timeout TIME    limit each update and lookup (default 0, no limit)
 
 %s
       --explain         also show how each agent was found

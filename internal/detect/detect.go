@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chhoumann/uca/internal/agents"
 	"github.com/chhoumann/uca/internal/agentspec"
@@ -97,7 +98,7 @@ var nodeManagerDefs = []struct {
 // non-empty trimmed line (so leading notice banners don't break path matching).
 func cmdBinDir(args ...string) func(*Env) string {
 	return func(e *Env) string {
-		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, 0)
+		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, e.Timeout)
 		if exitCode != 0 {
 			return ""
 		}
@@ -119,7 +120,7 @@ func lastNonEmptyLine(out string) string {
 // "<name>@<version>" tokens from its output.
 func cmdPackageList(args ...string) func(*Env) map[string]bool {
 	return func(e *Env) map[string]bool {
-		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, 0)
+		out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), args, e.Timeout)
 		if exitCode != 0 {
 			return nil
 		}
@@ -130,6 +131,10 @@ func cmdPackageList(args ...string) func(*Env) map[string]bool {
 // Env holds detected environment state. Construct it with New; its methods are
 // safe for concurrent use.
 type Env struct {
+	// Timeout limits each probe on its own (0 means no limit), so a stuck one
+	// does not use up the time of the next. Set it before the first lookup.
+	Timeout time.Duration
+
 	ctx context.Context
 
 	hasBrew   bool
@@ -236,6 +241,14 @@ func (e *Env) baseCtx() context.Context {
 // Err reports the detection context's error, if canceled or expired.
 func (e *Env) Err() error {
 	return e.baseCtx().Err()
+}
+
+// Limit bounds a lookup that takes its own context, as Timeout does for probes.
+func (e *Env) Limit(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.Timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, e.Timeout)
 }
 
 // HasBinary reports whether name resolves on PATH (cached).
@@ -419,7 +432,7 @@ func (e *Env) loadNpmPrefix() string {
 	if prefix := npmPrefixFast(); prefix != "" {
 		return prefix
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "prefix", "-g"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "prefix", "-g"}, e.Timeout)
 	if exitCode != 0 {
 		return ""
 	}
@@ -454,7 +467,7 @@ func (e *Env) loadNpmPkgs() map[string]bool {
 	// `npm list` exits nonzero for dependency problems (extraneous, invalid,
 	// missing peers) while still printing the full JSON tree, so the exit code
 	// is deliberately ignored; JSON parsing decides.
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "list", "-g", "--depth=0", "--json"}, 0)
+	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"npm", "list", "-g", "--depth=0", "--json"}, e.Timeout)
 	var payload struct {
 		Dependencies map[string]any `json:"dependencies"`
 	}
@@ -471,7 +484,7 @@ func (e *Env) loadNpmPkgs() map[string]bool {
 func (e *Env) loadPnpmPkgs() map[string]bool {
 	// Like npm, `pnpm list` can exit nonzero yet still print usable JSON, so
 	// the exit code is deliberately ignored; JSON parsing decides.
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"pnpm", "list", "-g", "--depth=0", "--json"}, 0)
+	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{"pnpm", "list", "-g", "--depth=0", "--json"}, e.Timeout)
 	type pnpmPayload struct {
 		Dependencies map[string]any `json:"dependencies"`
 	}
@@ -499,7 +512,7 @@ func (e *Env) loadBunBin() string {
 	if binDir, _ := bunDirsFast(); binDir != "" {
 		return binDir
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "bin", "-g"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "bin", "-g"}, e.Timeout)
 	if exitCode != 0 {
 		return ""
 	}
@@ -512,7 +525,7 @@ func (e *Env) loadBunPkgs() map[string]bool {
 			return pkgs
 		}
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "ls", "-g"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"bun", "pm", "ls", "-g"}, e.Timeout)
 	if exitCode != 0 {
 		return nil
 	}
@@ -586,7 +599,7 @@ func (e *Env) loadUvTools() map[string]bool {
 	if !e.hasUv {
 		return nil
 	}
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"uv", "tool", "list"}, e.Timeout)
 	if exitCode != 0 {
 		return nil
 	}
@@ -633,7 +646,7 @@ func (e *Env) loadBrewFormulae() map[string]bool {
 	}
 	// One `brew list` instead of a `brew list <formula>` per agent (brew is slow
 	// to cold-start); each line is "<formula> <version> [more versions]".
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"brew", "list", "--formula", "--versions"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"brew", "list", "--formula", "--versions"}, e.Timeout)
 	if exitCode != 0 {
 		return nil
 	}
@@ -656,7 +669,7 @@ func (e *Env) loadPipPkgs() map[string]bool {
 	// One `pip list` instead of a `pip show <pkg>` per agent. Names are normalized
 	// (lowercase, "_"->"-") to match pip's own canonicalization. Unlike npm/pnpm,
 	// a nonzero exit means pip itself failed, so it is treated as "no answer".
-	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"python3", "-m", "pip", "list", "--format", "freeze"}, 0)
+	out, exitCode, _, _ := runner.RunStdout(e.baseCtx(), []string{"python3", "-m", "pip", "list", "--format", "freeze"}, e.Timeout)
 	if exitCode != 0 {
 		return nil
 	}
@@ -713,7 +726,7 @@ func (e *Env) loadCodeExtensions() map[string]string {
 	if exts := readCodeExtensions(codeExtensionsDir(e.codeCmd)); exts != nil {
 		return exts
 	}
-	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{e.codeCmd, "--list-extensions", "--show-versions"}, 0)
+	out, _, _, _ := runner.RunStdout(e.baseCtx(), []string{e.codeCmd, "--list-extensions", "--show-versions"}, e.Timeout)
 	exts := map[string]string{}
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
@@ -754,7 +767,7 @@ func (e *Env) HelpMatches(binary, contains string) bool {
 	if e.baseCtx().Err() != nil {
 		return false
 	}
-	out, exitCode, _, _ := runner.Run(e.baseCtx(), []string{binary, "--help"}, 0)
+	out, exitCode, _, _ := runner.Run(e.baseCtx(), []string{binary, "--help"}, e.Timeout)
 	if e.baseCtx().Err() != nil {
 		return false
 	}

@@ -130,7 +130,7 @@ Run
       --serial          update agents one at a time
       --safe            one at a time, or N at a time with --concurrency N
       --concurrency N   run at most N updates at once (default 0, no limit)
-      --timeout TIME    stop after this long (default 0, no limit)
+      --timeout TIME    limit each update and lookup (default 0, no limit)
 
 Output
       --explain         also show how each agent was found
@@ -140,6 +140,8 @@ Output
       --version         print the version
   -h, --help            print this help
 ```
+
+`--timeout` applies to every update command on its own, and to every version, detection, and registry lookup around it. If a version or registry lookup runs out of time, the update still runs. If `uca` cannot find out in time how an agent was installed, it skips that agent. With `--check` and `--dry-run`, the limit covers the whole run.
 
 </details>
 

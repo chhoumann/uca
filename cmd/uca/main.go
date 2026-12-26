@@ -123,6 +123,7 @@ func main() {
 	}
 
 	env := detect.New(runCtx)
+	env.Timeout = opts.Timeout
 	// Kick off the detection loaders the selected agents can need (they run
 	// concurrently and dedupe with on-demand callers). Without this, the resolver
 	// goroutines all walk the managers in the same order and the once-guarded
@@ -134,11 +135,13 @@ func main() {
 	// and the live UI display them, and the update path uses them to skip
 	// commands for agents provably already at latest. Skip when the relevant
 	// manager/CLI isn't present so we don't fire unused network requests.
+	latestCtx, cancel := env.Limit(runCtx)
+	defer cancel()
 	if env.HasAnyNodeManager() {
-		env.PrefetchLatest(runCtx, nodePackages(selected))
+		env.PrefetchLatest(latestCtx, nodePackages(selected))
 	}
 	if env.CodeCmd() != "" {
-		env.PrefetchMarketplaceLatest(runCtx, extensionIDs(selected))
+		env.PrefetchMarketplaceLatest(latestCtx, extensionIDs(selected))
 	}
 
 	verCache = vercache.Open()

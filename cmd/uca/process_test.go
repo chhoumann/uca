@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -254,5 +256,57 @@ func TestUsageErrorIsShort(t *testing.T) {
 		if _, out, errOut := runUCA(t, args); out != "" || errOut != want {
 			t.Errorf("uca %s:\nstdout %q\nstderr %q\nwant   %q", args, out, errOut, want)
 		}
+	}
+}
+
+// --timeout also bounds what uca looks up around the updates. One agent's stuck
+// lookup costs that lookup only: every update here still runs and succeeds.
+func TestTimeoutCoversLookups(t *testing.T) {
+	dir := fakeMachine(t)
+	const hang = "exec /bin/sleep 8"
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(8 * time.Second):
+		}
+	}))
+	defer registry.Close()
+	t.Setenv("UCA_NO_REGISTRY_HTTP", "")
+	t.Setenv("npm_config_registry", registry.URL)
+	// uca asks the registry only about packages whose installed version it can read.
+	pkgDir := filepath.Join(dir, "lib", "node_modules", "@openai", "codex")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"version":"0.178.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(dir, "installed")
+	updated := filepath.Join(dir, "amp-updated")
+	for name, body := range map[string]string{
+		"npm":   "case \"$1\" in install) echo \"$*\" >> '" + installed + "' ;; prefix) echo '" + dir + "' ;; list) echo '{\"dependencies\":{\"@openai/codex\":{}}}' ;; view) " + hang + " ;; esac",
+		"droid": "case \"$1\" in --version) " + hang + " ;; update) echo updated ;; esac",
+		"amp":   "case \"$1\" in --version) [ -e '" + updated + "' ] && " + hang + "; echo 1.0.0 ;; update) : > '" + updated + "' ;; esac",
+		"agent": hang,
+	} {
+		writeExec(t, dir, name, "#!/bin/sh\n"+body+"\n")
+	}
+
+	start := time.Now()
+	code, out, _ := runUCA(t, "--timeout 1s --only claude,codex,droid,amp,cursor")
+	if took := time.Since(start); took > 6*time.Second {
+		t.Fatalf("uca took %s with --timeout 1s", took)
+	}
+	want := "amp: unknown 1.0.0 -> unknown\n" +
+		"claude: updated 2.1.353 -> 2.1.354\n" +
+		"codex: unchanged 0.178.1\n" +
+		"droid: updated version unknown\n" +
+		"cursor: skipped (missing)\n" +
+		"updated: claude droid\nunknown: amp\nunchanged: codex\nskipped (missing): cursor\n"
+	if got := timeRe.ReplaceAllString(out, ""); code != 0 || got != want {
+		t.Fatalf("exit %d, output:\n%s\nwant:\n%s", code, got, want)
+	}
+	if got := string(mustRead(t, installed)); got != "install -g @openai/codex@latest\n" {
+		t.Fatalf("npm ran %q", got)
 	}
 }
