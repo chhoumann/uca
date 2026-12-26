@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -141,5 +142,32 @@ func TestJSONWriteFailure(t *testing.T) {
 				t.Errorf("%s skip=%q: JSON write failure should exit 1 with a diagnostic, got %v, stderr %q", mode, skip, err, stderr.String())
 			}
 		}
+	}
+}
+
+func TestVersionString(t *testing.T) {
+	module := func(version, sum string) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: debug.Module{Path: "github.com/chhoumann/uca", Version: version, Sum: sum}}
+	}
+	for _, tc := range []struct {
+		name, release string
+		info          *debug.BuildInfo
+		want          string
+	}{
+		{"go install of a release", "dev", module("v0.11.0", "h1:x"), "0.11.0"},
+		{"go install of a commit", "dev", module("v0.11.1-0.20261226121737-4945c7d19090", "h1:x"), "0.11.1-0.20261226121737-4945c7d19090"},
+		{"checkout of a release tag", "dev", module("v0.11.0", ""), "dev"},
+		{"checkout without version control", "dev", module("(devel)", ""), "dev"},
+		{"no build info", "dev", nil, "dev"},
+		{"release build", "0.11.0", module("v0.11.1-0.20261226121737-4945c7d19090+dirty", ""), "0.11.0"},
+		{"release build wins over a download", "0.11.0", module("v0.12.0", "h1:x"), "0.11.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(old string) { buildVersion = old }(buildVersion)
+			buildVersion = tc.release
+			if got := versionString(tc.info); got != tc.want {
+				t.Fatalf("versionString = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
